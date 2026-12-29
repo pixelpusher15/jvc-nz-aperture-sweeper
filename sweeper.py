@@ -48,20 +48,31 @@ def find_spotread():
         hits = sorted(glob.glob(g)) if os.path.isabs(g) else []
         if hits: return hits[-1]
     return ''
+class ConfigError(ValueError): pass
 def _settings():
     c = dict(projector='', pgenerator='', ccss='', spotread='', model_name='', aperture_min=-15, password_style='hash', meter='',
              sessions=os.path.join(HERE, 'sessions'))
     f = os.environ.get('SWEEP_CONFIG', os.path.join(HERE, 'config.json'))
     if os.path.exists(f):
-        try: c.update({k: v for k, v in json.load(open(f, encoding='utf8')).items() if not k.startswith('_')})
-        except ValueError as e: sys.exit('config.json is not valid JSON: %s' % e)
+        try:
+            with open(f, encoding='utf-8-sig') as h: got = json.load(h)
+            if not isinstance(got, dict): raise ValueError('it is not a list of settings')
+        except ValueError as e:
+            raise ConfigError('%s cannot be read: %s. In a path, write / or \\\\ instead of a single \\.' % (f, e))
+        c.update({k: v for k, v in got.items() if not k.startswith('_')})
     for k in list(c):
         if os.environ.get('SWEEP_' + k.upper()): c[k] = os.environ['SWEEP_' + k.upper()]
-    if not c['spotread']: c['spotread'] = find_spotread()
     for k in ('ccss', 'spotread', 'sessions'):
         if c[k]: c[k] = os.path.expandvars(os.path.expanduser(c[k]))
+    if not c['spotread'] or not os.path.exists(c['spotread']): c['spotread'] = find_spotread() or c['spotread']      # moved or deleted: look again
+    try: c['aperture_min'] = int(c['aperture_min'])
+    except (TypeError, ValueError): raise ConfigError('%s: aperture_min must be a whole number, like -15' % f)
+    if SIM and not os.environ.get('SWEEP_SESSIONS'): c['sessions'] += '-sim'         # never mixed with real measurements
     return c
-CFG = _settings()
+try: CFG = _settings()
+except ConfigError as e:
+    if __name__ == '__main__': sys.exit(str(e))
+    raise                                         # the app shows it in a window
 SESS_DIR, SPOTREAD = CFG['sessions'], CFG['spotread']
 NO_CCSS = CFG['ccss'].strip().lower() == 'none'       # chosen on purpose: read without a correction file
 CCSS = '' if NO_CCSS else CFG['ccss']
@@ -69,7 +80,7 @@ def ccss_name(): return 'none' if NO_CCSS else os.path.basename(CCSS) if CCSS el
 PGEN_HOST = CFG['pgenerator'] or ('pgenerator.sim' if SIM else '')
 JVC_HOST = CFG['projector'] or ('projector.sim' if SIM else '')
 JVC_PORT = 20554
-EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+EDGE = next((e for e in (os.path.join(os.environ.get(k, ''), 'Microsoft', 'Edge', 'Application', 'msedge.exe') for k in ('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA')) if os.path.exists(e)), '')
 MODELS = {'D8A2': 'DLA-NZ500'}            # model codes seen so far (the projector's MD answer); others show as their code
 def need(value, what):
     if not value and not SIM: sys.exit('Set %s in config.json (copy config.example.json to start).' % what)
@@ -77,7 +88,7 @@ def need(value, what):
 
 WINDOW = (1295, 683)                      # 10% of a 4096 x 2160 frame, as in the AutoCal work
 D65 = (0.3127, 0.3290)
-APERTURES = list(range(0, int(CFG['aperture_min']) - 1, -1))
+APERTURES = list(range(0, CFG['aperture_min'] - 1, -1))
 GAIN_MIN, GAIN_MAX = -255, 0
 POS_FLAGS = {'screen': ['-p'], 'beam': ['-a']}
 PATTERNS = dict(W=(255, 255, 255), R=(255, 0, 0), G=(0, 255, 0), B=(0, 0, 255), K=(0, 0, 0))
@@ -155,7 +166,7 @@ def show(name):
     _sim['pattern'] = name
     if SIM: return
     r, g, b = PATTERNS[name]
-    need(PGEN_HOST, 'the PGenerator\'s address ("pgenerator")')
+    if not PGEN_HOST: raise PgenError('its address is not set')
     cmd = 'RGB=RECTANGLE;%d,%d;100;%d,%d,%d;0,0,0;-1,-1' % (*WINDOW, r, g, b)
     try: s = socket.create_connection((PGEN_HOST, 85), timeout=5)
     except OSError as e: raise PgenError(str(e))
@@ -191,14 +202,17 @@ class Jvc:
     def _try(self, pw, style):
         try: self.s = socket.create_connection((need(self.host, 'the projector\'s address ("projector")'), JVC_PORT), timeout=5)
         except ConnectionRefusedError: raise JvcError('the projector at %s is there but refuses the connection. Another controller may have it (turn off Home Assistant\'s JVC integration, close AutoCal), or network control is off in its menu.' % self.host)
-        except OSError as e: raise JvcError('no answer from the projector at %s:%d (%s). Is it on its network, with network control on?' % (self.host, JVC_PORT, e))
-        hello = self._exact(5)
-        if hello == b'PJ_NG': raise JvcError('the projector is busy or another controller is connected. Turn off Home Assistant\'s JVC integration (and close AutoCal) for the run.')
-        if hello != b'PJ_OK': raise JvcError('unexpected greeting from the projector: %r' % hello)
-        if style == 'hash': self.s.sendall(b'PJREQ_' + hashlib.sha256((pw + 'JVCKWPJ').encode()).hexdigest().upper().encode())   # 2024 models
-        elif style == 'plain': self.s.sendall(b'PJREQ_' + pw.encode()[:16].ljust(16, b'\0'))                                  # 2021 models
-        else: self.s.sendall(b'PJREQ')
-        ans = self._exact(5)
+        except OSError as e: self.s = None; raise JvcError('no answer from the projector at %s:%d (%s). Is it on its network, with network control on?' % (self.host, JVC_PORT, e))
+        try:
+            hello = self._exact(5)
+            if hello == b'PJ_NG': raise JvcError('the projector is busy or another controller is connected. Turn off Home Assistant\'s JVC integration (and close AutoCal) for the run.')
+            if hello != b'PJ_OK': raise JvcError('unexpected greeting from the projector: %r' % hello)
+            if style == 'hash': self.s.sendall(b'PJREQ_' + hashlib.sha256((pw + 'JVCKWPJ').encode()).hexdigest().upper().encode())   # 2024 models
+            elif style == 'plain': self.s.sendall(b'PJREQ_' + pw.encode()[:16].ljust(16, b'\0'))                                  # 2021 models
+            else: self.s.sendall(b'PJREQ')
+            ans = self._exact(5)
+        except OSError as e: self.close(); raise JvcError('the projector dropped the connection while logging in (%s)' % e)
+        except JvcError: self.close(); raise
         if ans == b'PJACK': return True
         self.close()
         if ans == b'PJNAK': return False
@@ -237,12 +251,13 @@ class Jvc:
         while not b.endswith(b'\n'):
             try: d = self.s.recv(1)
             except socket.timeout: return None
-            except OSError as e: raise JvcError('the connection to the projector was lost (%s)' % e)
-            if not d: raise JvcError('the projector closed the connection')
+            except OSError as e: self.close(); raise JvcError('the connection to the projector was lost (%s)' % e)
+            if not d: self.close(); raise JvcError('the projector closed the connection')
             b += d
         return b
     def _send(self, raw, want_value, timeout):
-        if time.time() - self.last > 40:          # the projector drops a connection after 60 s without a command
+        if self.s is None: self._connect()        # the last command lost the connection
+        elif time.time() - self.last > 40:          # the projector drops a connection after 60 s without a command
             try:
                 self.s.sendall(b'!\x89\x01\x00\x00\n'); self._line(3)
             except (OSError, JvcError): self.close(); self._connect()
@@ -312,7 +327,7 @@ class Jvc:
         if cmd == 'PMCC':
             if t not in _sim['corr'] or os.environ.get('SWEEP_SIM_NO_CORR') == '1': raise JvcError('the projector did not answer the read PMCC')
             return _sim['corr'][t]
-        return {'PW': '1', 'SC': '1', 'PMPM': '03', 'PMPR': '03', 'PMGT': '08', 'PMDC': '0', 'PMCV': '00DB', 'MD': 'ILAFPJ -- D8A2',
+        return {'PW': '1', 'SC': os.environ.get('SWEEP_SIM_SC', '1'), 'PMPM': '03', 'PMPR': '03', 'PMGT': '08', 'PMDC': os.environ.get('SWEEP_SIM_DC', '0'), 'PMCV': '00DB', 'MD': 'ILAFPJ -- D8A2',
                 'PMLA': _hex4(_sim['ap']), 'PMCL': t}[cmd]
     def _sim_set(self, cmd, value):
         t = _sim['temp']
@@ -327,7 +342,7 @@ class Jvc:
 
 def interactive():
     """a person at a terminal who can type the password (NUL and pipes don't count)"""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()): return False
+    if not (sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty()): return False
     if os.name == 'nt':
         try:
             import ctypes, msvcrt
@@ -474,7 +489,8 @@ class Meter:
         args = [SPOTREAD, *POS_FLAGS[pos], '-c', str(pick['index']), '-x'] + ([] if NO_CCSS else ['-X', CCSS])
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         self.q = queue.Queue(); threading.Thread(target=self._pump, daemon=True).start()
-        self._wait(r'any other key to take a reading', 40)
+        try: self._wait(r'any other key to take a reading', 40)
+        except BaseException: self.p.kill(); self.p.wait(); raise      # do not leave it running with the meter
     def _pump(self):
         while True:
             b = self.p.stdout.read(1)
@@ -562,11 +578,26 @@ def found_pending(): return _found_all().get(JVC_HOST)
 def _found_save(f):
     a = _found_all(); a.pop(JVC_HOST, None)
     if f: a[JVC_HOST] = f
+    _found_write(a)
+def _found_write(a):
     os.makedirs(SESS_DIR, exist_ok=True); tmp = _found_file() + '.tmp'
     with open(tmp, 'w', encoding='utf8') as o: json.dump(a, o, indent=1)
     swap(tmp, _found_file())
+def found_moved():
+    """(address, note) of a cut-off run at another address, unless that one is known to be another projector"""
+    if found_pending(): return None
+    return next(((h, f) for h, f in _found_all().items() if h != JVC_HOST and JVC_HOST not in f.get('not_at', [])), None)
+def found_settle(host, same):
+    """the note under host is for this projector (same), or for another one"""
+    a = _found_all(); f = a.get(host)
+    if not f: return False
+    if same: a[JVC_HOST] = a.pop(host)
+    else: f.setdefault('not_at', []).append(JVC_HOST)
+    _found_write(a); return True
 def note_found(j):
     """call before changing anything"""
+    mv = found_moved()
+    if mv: raise JvcError('a run on the projector at %s (%s) was cut off before its settings were restored. If this is the same projector at a new address, run `restore --from %s`; if not, `restore --not-from %s`.' % (mv[0], mv[1]['t'][:16], mv[0], mv[0]))
     if found_pending(): print('NOTE: an earlier run did not finish; its note of how the projector was found is kept.'); return
     _found_save(dict(t=now(), aperture=j.aperture(), temp=j.temp(), modes={}))
 def note_mode(j, code):
@@ -614,6 +645,11 @@ def put_back(j, keep):
 def blank():
     try: show('K')
     except (PgenError, OSError): pass
+
+def check_picture(st):
+    """before anything is changed or read"""
+    if st['dynamic_control'] not in ('0', None): raise JvcError('Dynamic Control is on. It dims the laser on black, so contrast would read far too high. Turn it off in the projector\'s menu, then start again.')
+    if st['signal'] == '0': raise JvcError('the projector has no signal. Put the receiver on the PGenerator\'s input, then start again.')
 
 def check_laser(S, st):
     lc = st.get('laser_current')
@@ -691,7 +727,7 @@ def cmd_baseline(a):
     prog('connect', detail=JVC_HOST)
     j = Jvc()
     try:
-        st = projector_state(j); check_laser(S, st)
+        st = projector_state(j); check_picture(st); check_laser(S, st)
         prog('setup', detail='aperture 0, High Bright')
         note_found(j)
         j.set_temp(HIGH_BRIGHT)
@@ -707,6 +743,9 @@ def cmd_baseline(a):
         finally: j.close()
     W1, W2 = r['W']
     mins, warn = warm(S)
+    if a.pos == 'screen': S['baseline'].pop('beam', None)     # the pair is read back to back
+    S.pop('fit', None)
+    if S['sweep']: S.setdefault('earlier_sweeps', []).append(S['sweep']); S['sweep'] = {}
     S['baseline'][a.pos] = dict(t=now(), minutes_at_ld100=round(mins), gains=g, drift_pct=round(abs(W2[1] / W1[1] - 1) * 100, 2),
                                 **{n: np.mean(r[n], 0).tolist() for n in 'WRGB'})
     save(S)
@@ -759,8 +798,20 @@ def shared_fit():
     except (OSError, ValueError): return None
     return C if C.get('ccss') == ccss_name() else None
 
+def sweep_set(S):
+    """target, mode and correction of the latest sweep"""
+    if S.get('sweep_set'): return S['sweep_set']
+    last = max(S['sweep'].values(), key=lambda f: f['t'], default=None)
+    return dict(target=last.get('target', list(D65)), temp=last.get('temp'), fit=last.get('fit')) if last else None
+def matching(S):
+    """the apertures done the way the latest sweep does them"""
+    w = sweep_set(S) if S.get('sweep') else None
+    if not w: return {}
+    return {k: f for k, f in S['sweep'].items() if f.get('temp') == w['temp'] and f.get('fit') == w['fit'] and all(abs(u - v) < 5e-5 for u, v in zip(f.get('target', D65), w['target']))}
+
 def load_matrix(S):
     if S.get('fit'): return np.array(S['fit']['matrix']), 'this session', S['fit']
+    if S['baseline']: sys.exit('The screen and beam readings of this session are not finished: do both, then fit.')
     C = shared_fit()
     if not C: sys.exit('No diffuser correction made with %s yet: run both baselines, then fit.' % ccss_name())
     return np.array(C['matrix']), 'session %s (%s)' % (C['session'], C['made']), C
@@ -773,8 +824,9 @@ def cmd_sweep(a):
         except (ValueError, AssertionError): sys.exit('--white is the target white as x,y, like 0.3127,0.3290')
     aps = [int(x) for x in a.apertures.split(',')] if a.apertures else APERTURES
     if any(ap not in APERTURES for ap in aps): sys.exit('apertures run from 0 to %d (set "aperture_min" in config.json for another range)' % APERTURES[-1])
-    same = lambda f: f.get('temp') == temp and all(abs(u - v) < 5e-5 for u, v in zip(f.get('target', D65), TARGET))
-    todo = [ap for ap in aps if a.redo or str(ap) not in S['sweep'] or not same(S['sweep'][str(ap)])]   # another target or mode: measure again
+    fit_id = '%s %s' % (fit['session'], fit['made'])
+    S['sweep_set'] = dict(target=list(TARGET), temp=temp, fit=fit_id); S['fit_used'] = dict(source=src, made=fit['made'], session=fit['session'])
+    have = matching(S); todo = [ap for ap in aps if a.redo or str(ap) not in have]     # another target, mode or correction: measure again
     if not todo: sys.exit('Every aperture asked for is done already (use --redo to measure again).')
     tn = target_name()
     print('sweep in %s from High Bright to %s, diffuser correction from %s, %d apertures: %s' % (TEMP_NAMES[temp], tn, src, len(todo), gstr(todo)))
@@ -782,7 +834,7 @@ def cmd_sweep(a):
     prog('connect', detail=JVC_HOST)
     j = Jvc(); m = None
     try:
-        st = projector_state(j); check_laser(S, st)
+        st = projector_state(j); check_picture(st); check_laser(S, st)
         note_found(j)
         prog('gaintest', detail=TEMP_NAMES[temp])
         j.set_temp(temp); was = note_mode(j, temp)      # the only mode whose gains or Correction are touched
@@ -834,7 +886,7 @@ def cmd_sweep(a):
             S['sweep'][str(ap)] = dict(t=now(), ap=ap, temp=temp, gains=list(g), status=status, rounds=rounds, minutes_at_ld100=round(mins),
                                        W=Wm.tolist(), K=K.tolist(), Ks=[v.tolist() for v in r['K']], contrast=round(con) if con else None,
                                        white_dE=round(white_dE(Wm), 3), dE_start=rounds[0]['dE'], drift_pct=round(abs(W2[1] / W[1] - 1) * 100, 2),
-                                       target=list(TARGET))
+                                       target=list(TARGET), fit=fit_id)
             save(S)
             print('  aperture %3d  DONE (%s): gains %s, contrast %s:1, white moved %.1f%% during contrast%s'
                   % (ap, status, gstr(g), '{:,}'.format(round(con)) if con else 'n/a', S['sweep'][str(ap)]['drift_pct'], warn))
@@ -871,7 +923,13 @@ def cmd_since(a):
     S = load(); S['ld100_since'] = a.time; save(S); print('LD Power 100 since %s' % a.time)
 
 def cmd_restore(a):
-    prog('restore'); blank(); restore()
+    prog('restore')
+    if a.not_from:
+        print('Noted: %s is another projector.' % a.not_from if found_settle(a.not_from, False) else 'There is no note for %s.' % a.not_from); return
+    if a.source and not found_settle(a.source, True): sys.exit('There is no note for %s.' % a.source)
+    mv = found_moved()
+    if mv: print('NOTE: a run on the projector at %s was cut off. If this is the same one at a new address: restore --from %s' % (mv[0], mv[0]))
+    blank(); restore()
 
 # ---------------------------------------------------------------- report
 BG, INK, SUB, DIM, GR = '#0e1116', '#f4f6f9', '#a3acb9', '#7f8a99', '#242a33'
@@ -897,10 +955,12 @@ def nice(hi):
     return s * math.ceil(hi / s), s
 
 def cmd_report(a):
-    S = load(); F = S['sweep']; d = os.path.join(SESS_DIR, S['name'])
+    S = load(); F = matching(S); W = sweep_set(S); d = os.path.join(SESS_DIR, S['name'])
     prog('report')
     aps = sorted((int(k) for k in F), reverse=True)
     if not aps: sys.exit('Nothing swept yet.')
+    other = sorted((int(k) for k in S['sweep'] if k not in F), reverse=True)
+    if other: print('NOTE: left out, measured with another target, mode or correction: aperture %s' % gstr(other))
     W0 = F['0']['W'][1] if '0' in F else None
     rows = []
     for ap in aps:
@@ -908,7 +968,7 @@ def cmd_report(a):
         rows.append(dict(aperture=ap, contrast=f['contrast'], white_Y=round(f['W'][1], 3), black_Y=round(f['K'][1], 6),
                          light_pct_of_ap0=round(100 * f['W'][1] / W0, 1) if W0 else None, gain_red=f['gains'][0], gain_green=f['gains'][1],
                          gain_blue=f['gains'][2], white_dE_start=f['dE_start'], white_dE_end=f['white_dE'], rounds=len(f['rounds']),
-                         status=f['status'], minutes_at_ld100=f['minutes_at_ld100']))
+                         mode=TEMP_NAMES.get(f['temp'], f['temp']), target_x=W['target'][0], target_y=W['target'][1], status=f['status'], minutes_at_ld100=f['minutes_at_ld100']))
     with open(os.path.join(d, 'results.csv'), 'w', encoding='utf8') as fo:
         fo.write(','.join(rows[0]) + '\n')
         for r in rows: fo.write(','.join('' if v is None else str(v) for v in r.values()) + '\n')
@@ -930,23 +990,23 @@ def cmd_report(a):
         fit = ('<table><tr><th>Color</th><th>Screen x, y</th><th>Diffuser x, y</th><th>Shift</th></tr>' +
                ''.join('<tr><td>%s</td><td>%.4f, %.4f</td><td>%.4f, %.4f</td><td>%.2f</td></tr>' % (r['color'].capitalize(), *r['screen_xy'], *r['beam_xy'], r['diffuser_shift_dE']) for r in C['check']) +
                '</table><p class="f">Aperture 0, High Bright, the same meter and correction file on both. Shift is dE ITP with brightness matched; the correction takes it to zero. Baselines %.0f min apart.</p>' % C['minutes_between_baselines'])
-    else: fit = '<p class="f">Correction from %s.</p>' % load_matrix(S)[1]
+    else: fit = '<p class="f">Correction from %s.</p>' % S.get('fit_used', {}).get('source', 'an earlier session')
     leg = lambda items: '<div class="leg">' + ''.join(f'<span><b class="k" style="background:{c}"></b>{n}</span>' for c, n in items) + '</div>'
     css = f'''*{{box-sizing:border-box}}body{{margin:0;background:{BG};color:{INK};font-family:"Segoe UI",sans-serif;padding:48px 60px;width:1600px}}h1{{font-size:44px;margin:0 0 8px;font-weight:700}}p{{margin:0;color:{SUB};font-size:20px;line-height:1.45}}h2{{font-size:25px;margin:34px 0 4px;font-weight:600}}.leg{{display:flex;gap:30px;margin:10px 0 8px;font-size:18px;color:{INK}}}.leg span{{display:flex;align-items:center;gap:10px}}b.k{{width:26px;height:6px;border-radius:3px;display:inline-block}}.r{{display:flex;justify-content:space-between}}svg{{display:block;font-family:"Segoe UI",sans-serif}}table{{border-collapse:collapse;font-size:17px;margin-top:8px;font-variant-numeric:tabular-nums}}td,th{{padding:8px 14px;text-align:right;color:{SUB};font-weight:400;border-bottom:1px solid {GR}}}td:first-child,th:first-child{{text-align:left;color:{INK}}}.f{{font-size:16px;margin-top:10px}}'''
     mins = [r['minutes_at_ld100'] for r in rows]
     when = (' Measured %d to %d minutes after LD Power was last changed.' % (min(mins), max(mins))) if min(mins) != max(mins) else ' Measured %d minutes after LD Power was last changed.' % mins[0]
-    temp = TEMP_NAMES.get(F[str(aps[0])]['temp'], '')
+    temp = TEMP_NAMES.get(W['temp'], '')
     html = f'''<meta charset="utf-8"><style>{css}</style><h1>JVC {S.get('model', '')} at every lens aperture</h1>
-<p>LD Power 100, gains changed in {temp} from High Bright, white calibrated to {target_name(F[str(aps[0])].get('target', D65))} with Gain red, green and blue at each aperture. 10% window, {S.get('meter', 'meter')} in the beam with its diffuser, {'no correction file' if S['ccss'] == 'none' else 'CCSS ' + S['ccss']} plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
+<p>LD Power 100, gains changed in {temp} from High Bright, white calibrated to {target_name(W['target'])} with Gain red, green and blue at each aperture. 10% window, {S.get('meter', 'meter')} in the beam with its diffuser, {'no correction file' if S['ccss'] == 'none' else 'CCSS ' + S['ccss']} plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
 <h2>Contrast, full white window against full black</h2>{con}
 <div class="r"><div><h2>Light, % of aperture 0</h2>{light}</div>
-<div><h2>Gains that give {target_name(F[str(aps[0])].get('target', D65))}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>
+<div><h2>Gains that give {target_name(W['target'])}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>
 <div class="r"><div><h2>White error, dE ITP</h2>{leg([(DIM, 'On arriving at the aperture'), (BLUE, 'After calibration')])}{err}</div>
 <div style="width:720px"><h2>Diffuser correction</h2>{fit}</div></div>'''
     hp = os.path.join(d, 'report.html'); open(hp, 'w', encoding='utf8').write(html)
     png = os.path.join(d, 'report.png')
-    if os.path.exists(EDGE):
-        if os.path.exists(png): os.remove(png)
+    if os.path.exists(png): os.remove(png)
+    if EDGE:
         prof = os.path.join(d, '.edge-profile')
         try:
             subprocess.run([EDGE, '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--force-device-scale-factor=1.25',
@@ -964,6 +1024,8 @@ def cmd_report(a):
               gstr([r['gain_red'], r['gain_green'], r['gain_blue']]), r['white_dE_start'], r['white_dE_end'], r['rounds'], r['status']))
 
 def main():
+    for o in (sys.stdout, sys.stderr):
+        if hasattr(o, 'reconfigure'): o.reconfigure(errors='replace', **({} if o.isatty() else {'encoding': 'utf-8'}))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('check'); p.add_argument('--meter', choices=POS_FLAGS)
@@ -976,7 +1038,9 @@ def main():
     p.add_argument('--white', help='target white as x,y (default D65: 0.3127,0.3290)')
     p.add_argument('--apertures'); p.add_argument('--redo', action='store_true')
     p.add_argument('--keep', action='store_true', help='leave the last aperture and gains set instead of putting the settings back')
-    for n in ('fit', 'report', 'restore'): sub.add_parser(n)
+    for n in ('fit', 'report'): sub.add_parser(n)
+    p = sub.add_parser('restore'); p.add_argument('--from', dest='source', metavar='ADDRESS', help='the projector had this address when the run was cut off')
+    p.add_argument('--not-from', metavar='ADDRESS', help='the run cut off at this address was on another projector')
     p = sub.add_parser('since'); p.add_argument('time')
     p = sub.add_parser('password'); p.add_argument('--forget', action='store_true', help='remove the saved password')
     argv = sys.argv[1:]                       # "--apertures -8,-9" would read as an option: glue it on

@@ -78,7 +78,7 @@ The app runs `sweeper.py` for each step, so everything below also works from a c
 | `password_style` | `hash` (the default) for newer models such as the NZ500 and NZ700; `plain` for the 2021 models such as the NZ7, NZ8 and NZ9, whose password login is a menu setting that sends it unscrambled. If one is refused, try the other |
 
 Any setting can also be given as an environment variable: `SWEEP_` and the name in capitals, such as
-`SWEEP_PROJECTOR`. `SWEEP_SIM=1` runs everything against a simulated projector and meter, for testing.
+`SWEEP_PROJECTOR`. `SWEEP_SIM=1` runs everything against a simulated projector and meter, for testing; it keeps its sessions in `sessions-sim`.
 
 ## How it works
 
@@ -117,7 +117,8 @@ It never touches the laser current and saves nothing to the projector's calibrat
 - Projector on and at **LD Power 100 for over an hour**. This matters most for the two baselines,
   because they are compared with each other. The tool warns if fewer minutes have passed, and if the
   laser current changes during a session.
-- Picture mode Natural, Color Profile BT.709, gamma 2.4, Dynamic Control off. `check` shows them.
+- Picture mode Natural, Color Profile BT.709, gamma 2.4, Dynamic Control off. `check` shows them. The
+  tool won't measure with Dynamic Control on or without a signal.
 - Receiver on input **PGen**.
 - AutoCal and HCFR closed: either one holds the meter.
 - **Home Assistant's JVC integration off** (or any other controller): the projector takes one
@@ -168,11 +169,12 @@ is installed; `report.html` opens in any browser.
 | `fit` | The diffuser correction, with how far the diffuser moves each color |
 | `sweep [--mode custom1\|custom2] [--white x,y] [--apertures 0,-1,-2] [--redo] [--keep]` | Calibrate white and measure contrast at each aperture. Apertures already done to the same target in the same mode are skipped unless `--redo` |
 | `report` | `results.csv`, `report.html` and `report.png` in the session folder |
-| `restore` | Puts the projector back as it was found, if a run could not |
+| `restore [--from ADDRESS] [--not-from ADDRESS]` | Puts the projector back as it was found, if a run could not. `--from`: its address has changed since then. `--not-from`: the run cut off at that address was on another projector |
 | `password [--forget]` | Enter or change the projector's network password, or remove the saved one |
 
 Sessions are saved in `sessions/<name>/` next to the script (git leaves that folder out): every raw
 reading, with its time, aperture, color temperature and gains, is in `session.json`. The latest
 correction is also kept as `sessions/diffuser_correction.json`; a later sweep in a new session uses it
 if that session has no baselines of its own. It belongs to the correction file and meter it was made
-with: with another of either, the baselines have to be done again. The `sessions` setting puts them somewhere else.
+with: with another of either, the baselines have to be done again. Reading a baseline again makes the
+correction and sweep built on the old one void (the old sweep stays in `session.json`). The `sessions` setting puts them somewhere else.

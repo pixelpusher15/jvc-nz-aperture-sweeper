@@ -3,7 +3,7 @@
 The window runs sweeper.py for each step and shows its progress. Settings go to config.json; the
 projector's password goes to the system password store (Windows Credential Manager), never to a file.
 """
-import ctypes, datetime as dt, importlib, importlib.util, json, math, os, queue, subprocess, sys, threading, time, webbrowser
+import ctypes, datetime as dt, importlib, importlib.util, json, math, os, queue, site, subprocess, sys, threading, time, webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, font as tkfont
 
@@ -28,8 +28,12 @@ def get_packages(names):
         res['r'] = r
     def poll():
         if 'r' not in res: w.after(150, poll); return
-        importlib.invalidate_caches(); r = res.pop('r')
+        r = res.pop('r')
+        if r.returncode == 0 and site.ENABLE_USER_SITE: site.addsitedir(site.getusersitepackages())     # pip may just have made this folder
+        importlib.invalidate_caches()
         if not missing_packages(): res['ok'] = True; w.destroy(); return
+        if r.returncode == 0 and not os.environ.get('SWEEP_RESTARTED'):       # they are in, but this Python cannot see them: a new one can
+            subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=dict(os.environ, SWEEP_RESTARTED='1')); w.destroy(); return
         msg.configure(text='That did not work. Is this computer online?\n\n' + ((r.stderr or r.stdout).strip().splitlines() or ['No reason given.'])[-1][:300], fg='#eb6263')
         b.configure(state='normal', text='Try again')
     def go():
@@ -41,10 +45,33 @@ def get_packages(names):
 if missing_packages() and not get_packages(missing_packages()): sys.exit()
 from PIL import Image, ImageDraw, ImageTk  # noqa: E402
 
-sys.path.insert(0, HERE)
-import sweeper  # noqa: E402
-
 CONFIG = os.environ.get('SWEEP_CONFIG', os.path.join(HERE, 'config.json'))
+
+def set_aside():
+    """keep an unreadable settings file under another name"""
+    os.replace(CONFIG, CONFIG + '.unreadable')
+
+def settings_trouble(text):
+    """the settings file cannot be read: say so instead of not opening. 'again', 'fresh' or None"""
+    w = tk.Tk(); w.title('JVC NZ Aperture Sweeper'); w.configure(bg='#161b22', padx=34, pady=28); w.resizable(False, False); res = {}
+    tk.Label(w, text='The settings file has a mistake in it', bg='#161b22', fg='#f4f6f9', font=('Segoe UI', 15, 'bold')).pack(anchor='w')
+    tk.Label(w, text=text + '\n\nFix it and try again, or start with new settings. The old file is kept.', bg='#161b22', fg='#a3acb9', font=('Segoe UI', 10), wraplength=480, justify='left').pack(anchor='w', pady=(8, 20))
+    r = tk.Frame(w, bg='#161b22'); r.pack(anchor='w'); w.press = {}
+    for t, v, bg in (('Try again', 'again', '#3987e5'), ('New settings', 'fresh', '#232a34'), ('Open the file', None, '#232a34')):
+        go = (lambda v=v: (res.update(v=v), w.destroy())) if v else (lambda: subprocess.Popen(['notepad', CONFIG]))
+        tk.Button(r, text=t, command=go, bg=bg, fg='white', activebackground='#4d97ef', activeforeground='white', relief='flat', bd=0, padx=16, pady=7, font=('Segoe UI', 10, 'bold'), cursor='hand2').pack(side='left', padx=(0, 8)); w.press[t] = go
+    w.update_idletasks(); w.geometry('+%d+%d' % ((w.winfo_screenwidth() - w.winfo_reqwidth()) // 2, w.winfo_screenheight() // 3)); w.mainloop()
+    return res.get('v')
+
+sys.path.insert(0, HERE)
+while True:
+    try: import sweeper; break  # noqa: E402
+    except ValueError as e:
+        if type(e).__name__ != 'ConfigError': raise
+        what = settings_trouble(str(e))
+        if not what: sys.exit()
+        if what == 'fresh': set_aside()
+
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PY = sys.executable.replace('pythonw.exe', 'python.exe')
 APS = sweeper.APERTURES
@@ -73,7 +100,7 @@ SUBS = {
 
 def read_config():
     try:
-        with open(CONFIG, encoding='utf8') as f: return json.load(f)
+        with open(CONFIG, encoding='utf-8-sig') as f: return json.load(f)
     except (OSError, ValueError): return {}
 
 
@@ -361,12 +388,20 @@ class Step:
             elif it['state'] == 'active': self.mark(it, 'fail')
 
 
+def error_line(out):
+    """(kind, text) of the tool's error, or (None, '')"""
+    for l in reversed(out):
+        for k in ('PROJECTOR', 'METER', 'PATTERN GENERATOR'):
+            if l.startswith(k): return k, l[len(k):].lstrip(': ')
+    return None, ''
+
+
 class Setup:
     """everything needed before measuring, on one page; each line looks for itself and turns green when it is ready"""
     ROWS = (('projector', 'Projector'), ('pgen', 'Pattern generator'), ('argyll', 'ArgyllCMS'), ('meter', 'Meter'), ('ccss', 'Correction file'))
 
     def __init__(self, app, first):
-        self.app, self.gen, self.state, self.angle, self.jobs = app, {}, {}, 0, {}
+        self.app, self.gen, self.state, self.angle, self.jobs, self.running = app, {}, {}, 0, {}, {}
         c = read_config()
         self.v_proj, self.v_pgen = tk.StringVar(value=c.get('projector', '')), tk.StringVar(value=c.get('pgenerator', ''))
         self.spotread, self.ccss = c.get('spotread', ''), c.get('ccss', ''); self.meters = []; self.v_meter = tk.StringVar(value=c.get('meter', '')); self.model = ''
@@ -423,18 +458,24 @@ class Setup:
         """look again once typing stops"""
         if self.jobs.get(key): self.d.after_cancel(self.jobs[key])
         self.gen[key] = self.gen.get(key, 0) + 1; self.mark(key, 'pending', ''); self.jobs[key] = self.d.after(900, lambda: self.look(key))
-    def back(self, key, work, done):
-        """work in the background; its answer counts only if nothing newer was asked and the window is still open"""
-        g = self.gen[key] = self.gen.get(key, 0) + 1
+    def back(self, key, work, done, ended=None):
+        """work in the background; its answer counts only if nothing newer was asked and the window is still open.
+        ended is called either way"""
+        g = self.gen[key] = self.gen.get(key, 0) + 1; self.running[key] = self.running.get(key, 0) + 1
+        def finish(r):
+            self.running[key] -= 1
+            if not self.d.winfo_exists(): return
+            if ended: ended()
+            if self.gen[key] == g: done(r)
         def go():
             try: r = work()
             except Exception as e: r = e
-            self.app.q.put(('call', lambda: done(r) if self.d.winfo_exists() and self.gen[key] == g else None))
+            self.app.q.put(('call', lambda: finish(r)))
         threading.Thread(target=go, daemon=True).start()
     def watch(self):
         """plugging the meter in or unzipping Argyll is noticed without a click"""
         if not self.d.winfo_exists(): return
-        if 'todo' in (self.state.get('argyll'), self.state.get('meter')): self.look('argyll', quiet=True)
+        if 'todo' in (self.state.get('argyll'), self.state.get('meter')) and not self.running.get('argyll'): self.look('argyll', quiet=True)
         self.d.after(3000, self.watch)
 
     def look(self, key, quiet=False):
@@ -492,14 +533,13 @@ class Setup:
         what, var, btn = ('projector', self.v_proj, self.b_find) if key == 'projector' else ('pgenerator', self.v_pgen, self.b_findp)
         btn.configure(state='disabled'); self.mark(key, 'active', 'Looking on your home network…')
         def done(r):
-            btn.configure(state='normal')
             if not isinstance(r, list) or not r:
                 self.mark(key, 'fail', 'Nothing found. ' + ('Is network control on in the projector\'s menu? Its address is shown there too.' if key == 'projector' else 'Is the PGenerator on, and on the same network?')); return
             if len(r) == 1 or var.get().strip() in r: var.set(var.get().strip() if var.get().strip() in r else r[0]); return
             i = self.pick('Which one?', 'More than one device answered.', [(h, '') for h in r], ('Address', ''))
             if i is not None: var.set(r[i])
             else: self.mark(key, 'fail', 'Several answered: %s.' % ', '.join(r[:5]))
-        self.back(key, lambda: sweeper.find_on_network(what), done)
+        self.back(key, lambda: sweeper.find_on_network(what), done, ended=lambda: btn.configure(state='normal'))
 
     def browse_argyll(self):
         f = filedialog.askopenfilename(parent=self.d, title='Argyll\'s spotread program (in its bin folder)', filetypes=[('spotread', 'spotread*'), ('All files', '*.*')])
@@ -550,7 +590,8 @@ class Setup:
         return res['v']
 
     def save(self):
-        self.app.write_config(projector=self.v_proj.get().strip(), pgenerator=self.v_pgen.get().strip(), ccss=self.ccss, meter=self.v_meter.get(), spotread=self.spotread)
+        self.app.write_config(projector=self.v_proj.get().strip(), pgenerator=self.v_pgen.get().strip(), ccss=self.ccss, meter=self.v_meter.get(),
+                              spotread=self.spotread if os.path.exists(os.path.expandvars(self.spotread)) else '')      # gone: search each time
         self.d.destroy(); self.app.say('Settings saved.', 'ok'); self.app.proj = None; self.app.refresh()
         if not self.app.setup_missing(): self.app.after(300, lambda: self.app.check(quiet=True))
 
@@ -685,6 +726,11 @@ class App(tk.Tk):
         return d, f
 
     def dialog(self, title, text, buttons=('OK',), kind='info'):
+        """True if the last button was pressed (or it is the only one)"""
+        return self.ask(title, text, buttons, kind) == buttons[-1] or len(buttons) == 1
+
+    def ask(self, title, text, buttons, kind='info'):
+        """the button pressed, or None"""
         d, f = self._dlg(title, {'error': RED, 'warn': AMBER}.get(kind, ACCENT))
         lab(f, text, wraplength=430, justify='left').pack(anchor='w', pady=(8, 18))
         res = {'v': None}; bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e')
@@ -692,7 +738,7 @@ class App(tk.Tk):
             RoundButton(bb, b, lambda b=b: (res.update(v=b), d.destroy()), kind='primary' if i == 0 else 'secondary').pack(side='right', padx=(8, 0))
         d.bind('<Return>', lambda *_: (res.update(v=buttons[-1]), d.destroy())); d.bind('<Escape>', lambda *_: d.destroy())
         self.place_over(d); dark_title(d); d.grab_set(); self.wait_window(d)
-        return res['v'] == buttons[-1] and len(buttons) > 1 or (len(buttons) == 1)
+        return res['v']
 
     def place_over(self, d):
         d.update_idletasks()
@@ -705,7 +751,9 @@ class App(tk.Tk):
         if c.get('gain_mode') in MODES: self.v_mode.set(c['gain_mode'])
 
     def write_config(self, **kw):
-        c = read_config(); c.update(kw)
+        c = read_config()
+        if not c and os.path.exists(CONFIG) and os.path.getsize(CONFIG) > 4: set_aside()      # someone broke it while the app was open: do not lose it
+        c.update(kw)
         with open(CONFIG, 'w', encoding='utf8') as f: json.dump(c, f, indent=2)
         importlib.reload(sweeper)
 
@@ -715,9 +763,9 @@ class App(tk.Tk):
         return [n for n, ok in (('the projector', sweeper.JVC_HOST), ('the pattern generator', sweeper.PGEN_HOST), ('ArgyllCMS', sweeper.SPOTREAD and os.path.exists(sweeper.SPOTREAD)),
                                 ('the correction file', sweeper.NO_CCSS or (sweeper.CCSS and os.path.exists(sweeper.CCSS)))) if not ok]
 
-    def set_up(self):
+    def set_up(self, ask=True):
         """True if ready to measure; otherwise opens the setup window"""
-        if not self.setup_missing(): return True
+        if not self.setup_missing(): return self.same_projector() if ask else True
         self.open_settings(); return False
 
     def open_settings(self, first=False):
@@ -823,13 +871,13 @@ class App(tk.Tk):
                 elif kind == 'line':
                     if val.startswith('\u00bb'): self.progress(val); continue
                     self.out.append(val)
-                    tag = ('err' if val.split(':')[0] in ('PROJECTOR', 'METER', 'PATTERN GENERATOR') else
+                    tag = ('err' if error_line([val])[0] else
                            'warn' if ('WARNING' in val or 'NOTE' in val) else 'ok' if ('DONE' in val or val.startswith('Saved') or 'put back' in val) else None)
                     self.say(val, tag)
                     if 'DONE' in val or 'baseline,' in val: self.refresh()
                 else: self.finished(val)
         except queue.Empty: pass
-        self.after(100, self.pump)
+        finally: self.after(100, self.pump)     # whatever happens, keep listening
 
     def spin(self):
         """turn the spinner of whatever is happening"""
@@ -853,18 +901,18 @@ class App(tk.Tk):
             if sweeper.found_pending(): self.run(['restore'])
             return
         if code == 0:
+            if step and self.proj and self.proj[0] != 'ok': self.proj = None        # it answers again
             self.running = step if done else None               # keep the step lit while the next command of it starts
             if done: done()
             if not self.busy: self.running = None
             self.refresh(); return
-        err = next((l for l in reversed(self.out) if l.split(':')[0] in ('PROJECTOR', 'METER', 'PATTERN GENERATOR')), None)
-        if err and 'NEEDS PASSWORD' in err:
+        kind, err = error_line(self.out)
+        if 'NEEDS PASSWORD' in err:
             self.refresh(); self.ask_password(then=retry); return
         if step: self.steps[step].finish(False)
-        if err and err.startswith('PROJECTOR'): self.proj = ('err', err.split(': ', 1)[-1])
-        self.refresh()
+        self.trouble(kind, err)
         if self.quiet: return
-        if err and 'SET CORRECTION' in err:
+        if 'SET CORRECTION' in err:
             m = self.v_mode.get()
             if self.dialog('Set %s to High Bright' % m, 'The projector does not say what %s is based on, so the app will not change that: it could not put it back.\n\n'
                            'In the projector\'s menu, choose Color Temp %s, note its Correction, set it to High Bright, then choose your usual Color Temp again. '
@@ -872,15 +920,22 @@ class App(tk.Tk):
                 self.ready_modes.add(m); self.do_sweep()
             return
         self.show_tab('Activity')
-        what = err.split(':')[0].title() if err else 'Something went wrong'
-        self.dialog(what, err.split(': ', 1)[-1] if err else (self.out[-1] if self.out else 'It stopped with an error.'), kind='error')
+        what = {'PROJECTOR': 'Projector', 'METER': 'Meter', 'PATTERN GENERATOR': 'Pattern generator'}.get(kind, 'Something went wrong')
+        self.dialog(what, err or (self.out[-1] if self.out else 'It stopped with an error.'), kind='error')
 
     def finished_quiet(self, code):
         if code == 0 and self.after_run and self.after_run[0]: self.after_run[0]()
-        else:
-            err = next((l for l in reversed(self.out) if l.startswith('PROJECTOR')), None)
-            if err and 'NEEDS PASSWORD' not in err: self.proj = ('err', err.split(': ', 1)[-1])
+        else: self.trouble(*error_line(self.out))
         self.refresh()
+
+    def trouble(self, kind, err):
+        """keep what is wrong in view, also after a check nobody asked for"""
+        if 'NEEDS PASSWORD' not in err and 'SET CORRECTION' not in err and kind != 'METER':
+            silent = any(w in err for w in ('no answer', 'refuses', 'busy', 'lost', 'dropped', 'closed'))
+            label = ('Pattern generator not answering · retry' if kind == 'PATTERN GENERATOR' else 'Projector not answering · retry' if silent else 'Projector needs a look · check again') if kind else 'The check did not finish · retry'
+            if kind or self.quiet: self.proj = ('err', err or (self.out[-1] if self.out else ''), label)
+        self.refresh()
+        if kind != 'PROJECTOR': self.offer_later()
 
     def stop(self):
         if not self.proc: return
@@ -896,7 +951,7 @@ class App(tk.Tk):
         if self.proc: self.stopped = True; self.kill()
         if sweeper.found_pending():
             self.pill.configure(text='Restoring settings…', colors=(ACCENT_D, ACCENT_D, '#9cc5f5')); self.update_idletasks()
-            try: subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=120, stdin=subprocess.DEVNULL, capture_output=True)
+            try: subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=120, env=dict(os.environ, PYTHONIOENCODING='utf-8'), stdin=subprocess.DEVNULL, capture_output=True)
             except subprocess.TimeoutExpired: pass
             if sweeper.found_pending():
                 self.dialog('Settings not restored', 'The projector did not answer, so it still has the settings it was measuring with. Its own are noted: open this app again '
@@ -905,18 +960,31 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ the steps
     def check(self, quiet=False):
-        if self.busy or not self.set_up(): return
+        if self.busy or not self.set_up(ask=False): return
         def done():
             info = [l.strip() for l in self.out if l.startswith('  ')]
             warn = [l.split('WARNING: ', 1)[1] for l in info if 'WARNING' in l]
             self.proj = ('warn', ' '.join(warn)) if warn else ('ok', info[0].split(' (')[0] if info else 'projector')
-            if sweeper.found_pending() and not self.offered: self.offered = True; self.after(200, self.offer_restore)
+            self.offer_later()
         self.run(['check'], done, quiet=quiet)
+
+    def offer_later(self):
+        if (sweeper.found_pending() or sweeper.found_moved()) and not self.offered: self.offered = True; self.after(200, self.offer_restore)
+
+    def same_projector(self):
+        """a run was cut off at another address: is it this projector? False only if that is left open"""
+        mv = sweeper.found_moved()
+        if not mv: return True
+        a = self.ask('Is this the same projector?', 'A run on %s was cut off before the projector got its settings back. The projector was at %s then; now it is at %s.'
+                     % (mv[1]['t'][:16], mv[0], sweeper.JVC_HOST), ('Not now', 'Another projector', 'The same one'), 'warn')
+        if a in ('Another projector', 'The same one'): sweeper.found_settle(mv[0], a == 'The same one'); self.refresh(); return True
+        return False
 
     def offer_restore(self):
         """an earlier run was cut off before the projector was put back"""
+        if self.busy or not self.same_projector(): return
         f = sweeper.found_pending()
-        if f and not self.busy and self.dialog('Restore the projector\'s settings?', 'A run on %s did not finish, so the projector still has the settings it was measuring with.' % f['t'][:16],
+        if f and self.dialog('Restore the projector\'s settings?', 'A run on %s did not finish, so the projector still has the settings it was measuring with.' % f['t'][:16],
                                                ('Not now', 'Restore'), 'warn'): self.do_restore()
 
     def since_ok(self):
@@ -955,7 +1023,7 @@ class App(tk.Tk):
             if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector has its own settings back.'
                            % sweeper.target_name([x, y]), ('Close', 'Open report')):
                 self.open_report()
-        self.chain(self.session_cmds(lambda S: not S or len(S.get('sweep', {})) == len(APS)) +
+        self.chain(self.session_cmds(lambda S: not S or len(sweeper.matching(S)) == len(APS)) +
                    [['sweep', '--mode', MODES[self.v_mode.get()], '--white', '%.4f,%.4f' % (x, y)] +
                     (['--correction-ready'] if self.v_mode.get() in self.ready_modes else []), ['report']], done, step=3)
 
@@ -977,6 +1045,12 @@ class App(tk.Tk):
             return S if S.get('ccss') == sweeper.ccss_name() else None     # made with another correction file: a new session
         except (OSError, ValueError): return None
 
+    def recent(self, S):
+        """measured in the last few hours: the LD Power time from then can still hold"""
+        t = S['readings'][-1]['t'] if S.get('readings') else S.get('created', '')
+        try: return (dt.datetime.now() - dt.datetime.strptime(t, '%Y-%m-%d %H:%M:%S')).total_seconds() < 3 * 3600
+        except ValueError: return False
+
     def warm_min(self, S):
         try: return (dt.datetime.now() - dt.datetime.strptime(S['ld100_since'], '%Y-%m-%d %H:%M')).total_seconds() / 60
         except (KeyError, ValueError, TypeError): return None
@@ -997,7 +1071,7 @@ class App(tk.Tk):
         if gone: text, fg, bg = 'Finish setting up', AMBER, '#3a2c17'
         elif self.busy and not self.quiet: text, fg, bg = 'Measuring…', '#9cc5f5', ACCENT_D
         elif self.busy: text, fg, bg = 'Checking the projector…', SUB, BTN
-        elif p and p[0] == 'err': text, fg, bg = 'Projector not answering · retry', RED, '#3a1d20'
+        elif p and p[0] == 'err': text, fg, bg = p[2], RED, '#3a1d20'
         elif m is None: text, fg, bg = 'Enter the LD Power time', SUB, BTN
         elif m < sweeper.WARM_MIN: text, fg, bg = 'Warming up · %d min to go' % (sweeper.WARM_MIN - m), AMBER, '#3a2c17'
         else: text, fg, bg = 'Ready · LD 100 for %d min' % m, GREEN, '#173a20'
@@ -1008,14 +1082,14 @@ class App(tk.Tk):
 
     def refresh(self):
         S = self.session() or {}
-        has = bool(S); B = S.get('baseline', {}); F = S.get('sweep', {})
-        shared = sweeper.shared_fit()
+        has = bool(S); B = S.get('baseline', {}); F = sweeper.matching(S)
+        shared = sweeper.shared_fit() if not B else None         # with readings of its own, a session uses only its own correction
         fitted = bool(S.get('fit') or shared)
-        report = has and os.path.exists(os.path.join(sweeper.SESS_DIR, S['name'], 'report.png'))
+        report = has and any(os.path.exists(os.path.join(sweeper.SESS_DIR, S['name'], f)) for f in ('report.png', 'report.html'))
         p = self.proj
-        sub = {'ok': ('%s · connected' % (p or ('', ''))[1], GREEN), 'warn': ('⚠ ' + (p or ('', ''))[1], AMBER), 'err': ((p or ('', ''))[1], RED)}.get((p or [None])[0])
+        sub = {'ok': ('%s · connected' % (p or ('', ''))[1], GREEN), 'warn': ('⚠ ' + (p or ('', ''))[1], AMBER), 'err': ((p or ('', ''))[1].split('. ')[0][:80], RED)}.get((p or [None])[0])
         self.l_sub.configure(text=sub[0] if sub else 'Diffuser correction, white calibration and contrast at every lens aperture', foreground=sub[1] if sub else SUB)
-        if has and not self.v_since.get(): self.v_since.set(S.get('ld100_since', ''))
+        if has and not self.v_since.get() and self.recent(S): self.v_since.set(S.get('ld100_since', ''))
         done = {1: 'screen' in B, 2: 'beam' in B and bool(S.get('fit')), 3: len(F) == len(APS)}
         able = {1: True, 2: 'screen' in B, 3: fitted}
         btns = {1: self.b_screen, 2: self.b_beam, 3: self.b_sweep}
@@ -1030,7 +1104,7 @@ class App(tk.Tk):
         elif shared:
             made = shared.get('made', '')[:16]
             self.l_corr.configure(text='Uses the saved diffuser correction from %s.' % made)
-        else: self.l_corr.configure(text='Needs steps 1 and 2 first.')
+        else: self.l_corr.configure(text='Needs step 2 first.' if 'screen' in B else 'Needs steps 1 and 2 first.')
         self.b_open.configure(state='normal' if report and not busy else 'disabled')
         self.b_restore.configure(state='normal' if sweeper.found_pending() and not busy else 'disabled')
         self.b_stop.configure(state='normal' if busy else 'disabled'); self.b_settings.configure(state='disabled' if busy else 'normal')

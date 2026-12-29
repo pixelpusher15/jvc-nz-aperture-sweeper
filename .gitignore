@@ -1,4 +1,5 @@
 sessions/
+sessions-sim/
 __pycache__/
 *.tmp
 .edge-profile/
