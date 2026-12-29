@@ -3,9 +3,10 @@
 The window runs sweeper.py for each step and shows its progress. Settings go to config.json; the
 projector's password goes to the system password store (Windows Credential Manager), never to a file.
 """
-import ctypes, datetime as dt, importlib, json, math, os, queue, subprocess, sys, threading
+import ctypes, datetime as dt, importlib, json, math, os, queue, subprocess, sys, threading, time
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, font as tkfont
+from PIL import Image, ImageDraw, ImageTk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -16,13 +17,26 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PY = sys.executable.replace('pythonw.exe', 'python.exe')
 APS = sweeper.APERTURES
 TEMPS = {'6500K': '6500k', 'Custom1': 'custom1'}
+WHITES = {'D65': (0.3127, 0.3290), 'D60': (0.3217, 0.3378), 'D55': (0.3324, 0.3474), 'DCI': (0.3140, 0.3510)}
 
 # the report's palette
-BG, CARD, FIELD, LINE, BTN, BTN_H = '#0e1116', '#161b22', '#0b0e13', '#262d37', '#222933', '#2c3440'
+BG, CARD, FIELD, LINE, BTN, BTN_H, OFF = '#0e1116', '#161b22', '#0b0e13', '#262d37', '#232a34', '#2d3542', '#1a2028'
 INK, SUB, DIM = '#f4f6f9', '#a3acb9', '#6b7685'
 ACCENT, ACCENT_H, ACCENT_D = '#3987e5', '#4d97ef', '#1d3d66'
 GREEN, AMBER, RED = '#2fbf4a', '#f0a03c', '#eb6263'
 F = 'Segoe UI'
+
+# what each step does on its own, in order: (key the tool reports, what it is)
+SUBS = {
+    1: [('connect', 'Connect to the projector'), ('setup', 'Aperture 0 and High Bright'),
+        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Put the projector settings back')],
+    2: [('connect', 'Connect to the projector'), ('setup', 'Aperture 0 and High Bright'),
+        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Put the projector settings back'),
+        ('fit', 'Make the diffuser correction')],
+    3: [('connect', 'Connect to the projector'), ('gaintest', 'Check the gains can be changed'),
+        ('aperture', 'Calibrate white and measure contrast'), ('restore', 'Put the projector settings back'),
+        ('report', 'Make the report')],
+}
 
 
 def read_config():
@@ -41,204 +55,393 @@ def dark_title(win):
     except Exception: pass
 
 
+# ---------------------------------------------------------------- smooth rounded shapes (drawn large, then shrunk)
+_IMG = {}
+def _rgb(h): return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+def rimg(w, h, r, fill, outline=None, width=1):
+    key = ('r', w, h, r, fill, outline, width)
+    if key not in _IMG:
+        k = 4; im = Image.new('RGBA', (w * k, h * k), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+        d.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=r * k, fill=_rgb(fill) + (255,),
+                            outline=(_rgb(outline) + (255,)) if outline else None, width=width * k if outline else 0)
+        _IMG[key] = ImageTk.PhotoImage(im.resize((w, h), Image.LANCZOS))
+    return _IMG[key]
+
+def circle_img(state, size=26):
+    key = ('c', state, size)
+    if key not in _IMG:
+        k = 4; s = size * k; im = Image.new('RGBA', (s, s), (0, 0, 0, 0)); d = ImageDraw.Draw(im); m = 2 * k
+        if state == 'done':
+            d.ellipse((m, m, s - m, s - m), fill=_rgb(GREEN))
+            d.line([(s * .3, s * .52), (s * .44, s * .66), (s * .71, s * .37)], fill=_rgb(BG), width=int(2.6 * k), joint='curve')
+        elif state == 'run': d.ellipse((m, m, s - m, s - m), fill=_rgb(AMBER))
+        elif state == 'fail': d.ellipse((m, m, s - m, s - m), fill=_rgb(RED))
+        else: d.ellipse((m, m, s - m, s - m), outline=_rgb(ACCENT if state == 'ready' else LINE), width=2 * k)
+        _IMG[key] = ImageTk.PhotoImage(im.resize((size, size), Image.LANCZOS))
+    return _IMG[key]
+
+def small_img(state, angle=0, size=16):
+    """substep markers: pending dot, done tick, failed cross, and the spinner's frames"""
+    key = ('s', state, angle, size)
+    if key not in _IMG:
+        k = 4; s = size * k; im = Image.new('RGBA', (s, s), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+        if state == 'spin':
+            d.ellipse((2 * k, 2 * k, s - 2 * k, s - 2 * k), outline=_rgb(LINE), width=2 * k)
+            d.arc((2 * k, 2 * k, s - 2 * k, s - 2 * k), angle, angle + 100, fill=_rgb(ACCENT), width=2 * k)
+        elif state == 'done':
+            d.line([(s * .22, s * .52), (s * .42, s * .72), (s * .8, s * .3)], fill=_rgb(GREEN), width=int(2.2 * k), joint='curve')
+        elif state == 'fail':
+            d.line([(s * .28, s * .28), (s * .72, s * .72)], fill=_rgb(RED), width=2 * k); d.line([(s * .72, s * .28), (s * .28, s * .72)], fill=_rgb(RED), width=2 * k)
+        else: d.ellipse((s * .38, s * .38, s * .62, s * .62), fill=_rgb(LINE))
+        _IMG[key] = ImageTk.PhotoImage(im.resize((size, size), Image.LANCZOS))
+    return _IMG[key]
+
+def small_dot():
+    key = ('dot',)
+    if key not in _IMG:
+        k = 4; s = 12 * k; im = Image.new('RGBA', (s, s), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+        d.ellipse((0, 0, s - 1, s - 1), fill=_rgb(CARD)); d.ellipse((2 * k, 2 * k, s - 2 * k - 1, s - 2 * k - 1), fill=_rgb(ACCENT))
+        _IMG[key] = ImageTk.PhotoImage(im.resize((12, 12), Image.LANCZOS))
+    return _IMG[key]
+
+
+class RoundCard(tk.Canvas):
+    """a rounded panel; put widgets in .inner (background CARD). grow=True fills the height it is given"""
+    def __init__(self, parent, bg=BG, fill=CARD, radius=14, pad=16, grow=False, outline=LINE, width=None):
+        super().__init__(parent, bg=bg, highlightthickness=0, bd=0, height=40, **({'width': width} if width else {}))
+        self.fill, self.radius, self.pad, self.grow, self.outline = fill, radius, pad, grow, outline
+        self.inner = tk.Frame(self, bg=fill)
+        self.win = self.create_window(pad, pad, window=self.inner, anchor='nw')
+        self.bind('<Configure>', self._draw); self.inner.bind('<Configure>', self._fit)
+    def _fit(self, e=None):
+        if not self.grow: self.configure(height=self.inner.winfo_reqheight() + 2 * self.pad)
+    def _draw(self, e=None):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4 or h < 4: return
+        self.delete('bg'); self.create_image(0, 0, image=rimg(w, h, self.radius, self.fill, self.outline), anchor='nw', tags='bg'); self.tag_lower('bg')
+        self.itemconfigure(self.win, width=w - 2 * self.pad, **({'height': h - 2 * self.pad} if self.grow else {}))
+
+
+class RoundButton(tk.Canvas):
+    KINDS = {'primary': (ACCENT, ACCENT_H, 'white'), 'secondary': (BTN, BTN_H, INK), 'danger': (BTN, '#3a2226', RED),
+             'chip': (BTN, BTN_H, SUB), 'chip-on': (ACCENT_D, ACCENT_D, INK)}
+    def __init__(self, parent, text='', command=None, kind='secondary', bg=CARD, height=34, padx=16, radius=9, font=(F, 10, 'bold'), width=None, colors=None):
+        self.f = tkfont.Font(font=font); self.padx, self.radius, self.font = padx, radius, font
+        self.text, self.command, self.kind, self.state, self.colors = text, command, kind, 'normal', colors
+        self.hover = self.pressed = False; self.fixed_w = width
+        super().__init__(parent, bg=bg, highlightthickness=0, bd=0, height=height, width=self._width())
+        self.bind('<Enter>', lambda e: self._set(hover=True)); self.bind('<Leave>', lambda e: self._set(hover=False, pressed=False))
+        self.bind('<ButtonPress-1>', lambda e: self._set(pressed=True)); self.bind('<ButtonRelease-1>', self._release)
+        self.draw()
+    def _width(self): return self.fixed_w or self.f.measure(self.text) + 2 * self.padx
+    def _set(self, **k):
+        for a, v in k.items(): setattr(self, a, v)
+        self.draw()
+    def _release(self, e):
+        was = self.pressed; self._set(pressed=False)
+        if was and self.state != 'disabled' and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height() and self.command: self.command()
+    def draw(self):
+        w, h = int(self['width']), int(self['height']); self.delete('all')
+        fill, hov, fg = self.colors or self.KINDS[self.kind]
+        if self.state == 'disabled': fill, fg = OFF, DIM
+        elif self.pressed: fill = ACCENT_D if self.kind == 'primary' else LINE
+        elif self.hover: fill = hov
+        self.create_image(0, 0, image=rimg(w, h, self.radius, fill), anchor='nw')
+        self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=self.font)
+        super().configure(cursor='hand2' if self.state != 'disabled' and self.command else '')
+    def configure(self, cnf=None, **kw):
+        st = kw.pop('state', None); style = kw.pop('style', None); kind = kw.pop('kind', None); text = kw.pop('text', None)
+        colors = kw.pop('colors', None)
+        if st: self.state = st
+        if style: self.kind = 'primary' if style.startswith('Accent') else 'secondary'
+        if kind: self.kind = kind
+        if colors: self.colors = colors
+        if text is not None: self.text = text; super().configure(width=self._width())
+        if cnf or kw: super().configure(cnf, **kw)
+        self.draw()
+    def cget(self, key):
+        return {'text': self.text, 'state': self.state}.get(key) if key in ('text', 'state') else super().cget(key)
+    def invoke(self):
+        if self.state != 'disabled' and self.command: self.command()
+
+
+class RoundEntry(tk.Canvas):
+    def __init__(self, parent, textvariable=None, width=160, bg=CARD, show=None, font=(F, 10), height=34):
+        super().__init__(parent, bg=bg, highlightthickness=0, bd=0, width=width, height=height)
+        self.entry = tk.Entry(self, textvariable=textvariable, relief='flat', bd=0, bg=FIELD, fg=INK, insertbackground=INK,
+                              disabledbackground=FIELD, highlightthickness=0, font=font, show=show or '', selectbackground=ACCENT)
+        self.win = self.create_window(11, height / 2, window=self.entry, anchor='w', width=width - 22)
+        self.focused = False; self.entry.bind('<FocusIn>', lambda e: self._f(True)); self.entry.bind('<FocusOut>', lambda e: self._f(False))
+        self.bind('<Configure>', lambda e: self.draw()); self.draw()
+    def _f(self, v): self.focused = v; self.draw()
+    def draw(self):
+        w, h = self.winfo_width() if self.winfo_width() > 4 else int(self['width']), int(self['height'])
+        self.delete('bg'); self.create_image(0, 0, image=rimg(w, h, 8, FIELD, ACCENT if self.focused else LINE), anchor='nw', tags='bg'); self.tag_lower('bg')
+        self.itemconfigure(self.win, width=w - 22)
+    def get(self): return self.entry.get()
+
+
+class Segmented(tk.Frame):
+    """a row of chips, one chosen"""
+    def __init__(self, parent, options, variable, bg=CARD, command=None):
+        super().__init__(parent, bg=bg); self.var = variable; self.btns = {}; self.command = command
+        for o in options:
+            b = RoundButton(self, o, lambda o=o: self.pick(o), kind='chip', bg=bg, height=28, padx=12, radius=8, font=(F, 9, 'bold'))
+            b.pack(side='left', padx=(0, 6)); self.btns[o] = b
+        variable.trace_add('write', lambda *_: self.show()); self.show()
+    def pick(self, o):
+        self.var.set(o)
+        if self.command: self.command(o)
+    def show(self):
+        for o, b in self.btns.items(): b.configure(kind='chip-on' if self.var.get() == o else 'chip')
+
+
+class Bar(tk.Canvas):
+    def __init__(self, parent, bg=CARD, height=6):
+        super().__init__(parent, bg=bg, highlightthickness=0, bd=0, height=height); self.v = 0; self.bind('<Configure>', lambda e: self.draw())
+    def set(self, frac): self.v = max(0, min(1, frac)); self.draw()
+    def draw(self):
+        w, h = self.winfo_width(), int(self['height']); self.delete('all')
+        if w < 10: return
+        self.create_image(0, 0, image=rimg(w, h, h // 2, LINE), anchor='nw')
+        fw = int(round(w * self.v))
+        if fw >= h: self.create_image(0, 0, image=rimg(fw, h, h // 2, ACCENT), anchor='nw')
+
+
 def styles(root):
     s = ttk.Style(root); s.theme_use('clam')
     root.option_add('*Font', (F, 10))
-    for k, v in (('background', FIELD), ('foreground', INK), ('selectBackground', ACCENT), ('selectForeground', 'white')):
-        root.option_add('*TCombobox*Listbox.' + k, v)
     s.configure('.', background=BG, foreground=INK, fieldbackground=FIELD, bordercolor=LINE, lightcolor=LINE, darkcolor=LINE,
-                troughcolor=FIELD, focuscolor=BG, selectbackground=ACCENT, selectforeground='white', insertcolor=INK, font=(F, 10))
-    s.configure('TFrame', background=BG); s.configure('Card.TFrame', background=CARD)
+                troughcolor=CARD, focuscolor=BG, selectbackground=ACCENT, selectforeground='white', insertcolor=INK, font=(F, 10))
+    s.configure('TFrame', background=BG)
     for name, bg in (('', BG), ('Card.', CARD)):
         s.configure(name + 'TLabel', background=bg, foreground=INK)
         s.configure(name + 'Hint.TLabel', background=bg, foreground=SUB, font=(F, 9))
         s.configure(name + 'Dim.TLabel', background=bg, foreground=DIM, font=(F, 9))
         s.configure(name + 'Title.TLabel', background=bg, foreground=INK, font=(F, 11, 'bold'))
         s.configure(name + 'Section.TLabel', background=bg, foreground=DIM, font=(F, 9, 'bold'))
-    s.configure('TButton', background=BTN, foreground=INK, bordercolor=LINE, lightcolor=BTN, darkcolor=BTN, padding=(12, 5), relief='flat')
-    s.map('TButton', background=[('disabled', '#1b212a'), ('pressed', LINE), ('active', BTN_H)], foreground=[('disabled', DIM)],
-          bordercolor=[('disabled', LINE)], lightcolor=[('active', BTN_H)], darkcolor=[('active', BTN_H)])
-    s.configure('Accent.TButton', background=ACCENT, foreground='white', bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT, font=(F, 10, 'bold'))
-    s.map('Accent.TButton', background=[('disabled', '#1b212a'), ('pressed', ACCENT_D), ('active', ACCENT_H)], foreground=[('disabled', DIM)],
-          bordercolor=[('disabled', LINE), ('active', ACCENT_H)], lightcolor=[('active', ACCENT_H)], darkcolor=[('active', ACCENT_H)])
-    s.configure('Stop.TButton', background=BTN, foreground=RED, bordercolor=LINE, lightcolor=BTN, darkcolor=BTN)
-    s.map('Stop.TButton', background=[('disabled', BG), ('active', '#3a2226')], foreground=[('disabled', DIM)], bordercolor=[('disabled', BG)])
-    s.configure('TEntry', fieldbackground=FIELD, foreground=INK, bordercolor=LINE, lightcolor=FIELD, darkcolor=FIELD, padding=5)
-    s.map('TEntry', bordercolor=[('focus', ACCENT)], lightcolor=[('focus', ACCENT)])
-    s.configure('TCombobox', fieldbackground=FIELD, background=BTN, foreground=INK, arrowcolor=SUB, bordercolor=LINE, lightcolor=FIELD, darkcolor=FIELD, padding=4)
-    s.map('TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('readonly', INK)], selectbackground=[('readonly', FIELD)],
-          selectforeground=[('readonly', INK)], background=[('active', BTN_H)])
     s.configure('Treeview', background=CARD, fieldbackground=CARD, foreground=INK, bordercolor=CARD, lightcolor=CARD, darkcolor=CARD, rowheight=25, font=(F, 10))
     s.map('Treeview', background=[('selected', ACCENT_D)], foreground=[('selected', INK)])
     s.layout('Treeview', [('Treeview.treearea', {'sticky': 'nswe'})])
     s.configure('Treeview.Heading', background=CARD, foreground=DIM, bordercolor=CARD, lightcolor=CARD, darkcolor=CARD, relief='flat', font=(F, 9, 'bold'), padding=(4, 6))
     s.map('Treeview.Heading', background=[('active', CARD)])
-    s.configure('TNotebook', background=CARD, bordercolor=CARD, lightcolor=CARD, darkcolor=CARD, tabmargins=(12, 8, 12, 0))
-    s.configure('TNotebook.Tab', background=CARD, foreground=DIM, bordercolor=CARD, lightcolor=CARD, darkcolor=CARD, padding=(14, 6), font=(F, 10, 'bold'))
-    s.map('TNotebook.Tab', background=[('selected', CARD)], foreground=[('selected', INK), ('active', SUB)],
-          bordercolor=[('selected', ACCENT)], lightcolor=[('selected', ACCENT)], expand=[('selected', (0, 0, 0, 0))])
-    s.configure('Vertical.TScrollbar', background=BTN, troughcolor=CARD, bordercolor=CARD, arrowcolor=SUB, lightcolor=BTN, darkcolor=BTN, gripcount=0)
-    s.map('Vertical.TScrollbar', background=[('active', BTN_H)])
-    s.configure('Horizontal.TProgressbar', background=ACCENT, troughcolor=FIELD, bordercolor=FIELD, lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
+    for o in ('Vertical.TScrollbar',):
+        s.configure(o, background=BTN, troughcolor=CARD, bordercolor=CARD, arrowcolor=SUB, lightcolor=BTN, darkcolor=BTN, gripcount=0)
+        s.map(o, background=[('active', BTN_H)])
 
 
-def icon(root):
-    """a lens aperture: six blades around an opening, in the accent blue"""
-    n = 64; img = tk.PhotoImage(width=n, height=n); rows = []
-    for y in range(n):
-        row = []
-        for x in range(n):
-            dx, dy = x - n / 2 + .5, y - n / 2 + .5; r = math.hypot(dx, dy); a = math.atan2(dy, dx)
-            blade = (math.degrees(a) + 360) % 60 < 30
-            if r > 30: row.append('{}')
-            elif r > 27: row.append(ACCENT)
-            elif r > 11: row.append('#2a5c9c' if blade else '#1d3d66')
-            else: row.append(BG)
-        rows.append('{' + ' '.join('#000000' if c == '{}' else c for c in row) + '}')
-    img.put(' '.join(rows))
-    for y in range(n):
-        for x in range(n):
-            if math.hypot(x - n / 2 + .5, y - n / 2 + .5) > 30: img.transparency_set(x, y, True)
-    root.iconphoto(True, img); root._icon = img
-
-
-def card(parent, **pack):
-    outer = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
-    outer.pack(**pack)
-    inner = ttk.Frame(outer, style='Card.TFrame', padding=14); inner.pack(fill='both', expand=True)
-    return inner
+def lab(parent, text='', style='Card.TLabel', **kw):
+    return ttk.Label(parent, text=text, style=style, **kw)
 
 
 class Step:
-    """a numbered step: a status circle, a title, a hint, and a row for its controls"""
+    """a numbered step: a status circle, a title, a hint, a row for its controls, and what it does on its own"""
     def __init__(self, parent, n, title, hint):
         self.n = n
-        top = ttk.Frame(parent, style='Card.TFrame'); top.pack(fill='x', pady=(10 if n > 1 else 0, 0))
+        top = tk.Frame(parent, bg=CARD); top.pack(fill='x', pady=(14 if n > 1 else 0, 0))
         self.c = tk.Canvas(top, width=26, height=26, bg=CARD, highlightthickness=0); self.c.pack(side='left', anchor='n')
-        txt = ttk.Frame(top, style='Card.TFrame'); txt.pack(side='left', fill='x', expand=True, padx=(10, 0))
-        self.title = ttk.Label(txt, text=title, style='Card.Title.TLabel'); self.title.pack(anchor='w')
-        if hint: ttk.Label(txt, text=hint, style='Card.Hint.TLabel', wraplength=340, justify='left').pack(anchor='w')
-        self.row = ttk.Frame(txt, style='Card.TFrame'); self.row.pack(fill='x', pady=(5, 0))
-        self.set('locked')
+        txt = tk.Frame(top, bg=CARD); txt.pack(side='left', fill='x', expand=True, padx=(12, 0)); self.txt = txt
+        self.title = lab(txt, title, 'Card.Title.TLabel'); self.title.pack(anchor='w')
+        self.hint = lab(txt, hint, 'Card.Hint.TLabel', wraplength=340, justify='left') if hint else None
+        if self.hint: self.hint.pack(anchor='w')
+        self.row = tk.Frame(txt, bg=CARD); self.row.pack(fill='x', pady=(8, 0)); self.hint_on = True
+        self.subs = tk.Frame(txt, bg=CARD)
+        self.items = {}
+        for key, text in SUBS[n]:
+            r = tk.Frame(self.subs, bg=CARD); r.pack(fill='x', pady=1)
+            ic = tk.Canvas(r, width=16, height=16, bg=CARD, highlightthickness=0); ic.pack(side='left', anchor='n', pady=2)
+            body = tk.Frame(r, bg=CARD); body.pack(side='left', fill='x', expand=True, padx=(8, 0))
+            l = lab(body, text, 'Card.Dim.TLabel'); l.pack(anchor='w')
+            d = lab(body, '', 'Card.Dim.TLabel'); bar = Bar(body, height=5)
+            self.items[key] = dict(icon=ic, label=l, detail=d, bar=bar, state='pending', shown_bar=False)
+        self.state = None; self.set('locked'); self.reset()
 
     def set(self, state):
-        c = self.c; c.delete('all')
-        if state == 'done':
-            c.create_oval(2, 2, 24, 24, fill=GREEN, outline=GREEN); c.create_line(8, 13, 12, 17, 19, 9, fill=BG, width=2.4, capstyle='round', joinstyle='round')
-        elif state == 'run':
-            c.create_oval(2, 2, 24, 24, fill=AMBER, outline=AMBER); c.create_text(13, 13, text=str(self.n), fill=BG, font=(F, 10, 'bold'))
-        elif state == 'ready':
-            c.create_oval(2, 2, 24, 24, outline=ACCENT, width=2); c.create_text(13, 13, text=str(self.n), fill=INK, font=(F, 10, 'bold'))
-        else:
-            c.create_oval(2, 2, 24, 24, outline=LINE, width=2); c.create_text(13, 13, text=str(self.n), fill=DIM, font=(F, 10, 'bold'))
+        if state == self.state: return
+        self.c.delete('all'); self.c.create_image(0, 0, image=circle_img(state), anchor='nw')
+        if state in ('ready', 'locked', 'run'):
+            self.c.create_text(13, 13, text=str(self.n), fill=BG if state == 'run' else (INK if state == 'ready' else DIM), font=(F, 10, 'bold'))
         self.title.configure(foreground=DIM if state == 'locked' else INK)
         self.state = state
+
+    def reset(self):
+        for it in self.items.values():
+            self.mark(it, 'pending'); it['detail'].configure(text=''); it['detail'].pack_forget(); it['bar'].pack_forget(); it['shown_bar'] = False
+
+    def show_hint(self, on):
+        if not self.hint or on == self.hint_on: return
+        if on: self.hint.pack(anchor='w', before=self.row)
+        else: self.hint.pack_forget()
+        self.hint_on = on
+
+    def show_subs(self, on):
+        if on: self.subs.pack(fill='x', pady=(10, 0))
+        else: self.subs.pack_forget()
+
+    def mark(self, it, state, angle=0):
+        it['state'] = state
+        it['icon'].delete('all'); it['icon'].create_image(0, 0, image=small_img('spin' if state == 'active' else state, angle), anchor='nw')
+        it['label'].configure(foreground={'active': INK, 'done': SUB, 'fail': RED}.get(state, DIM))
+
+    def activate(self, key):
+        keys = [k for k, _ in SUBS[self.n]]; i = keys.index(key)
+        for k in keys[:i]:
+            it = self.items[k]
+            if it['state'] != 'done': self.mark(it, 'done'); it['detail'].pack_forget(); it['bar'].pack_forget(); it['shown_bar'] = False
+        if self.items[key]['state'] != 'active': self.mark(self.items[key], 'active')
+
+    def detail(self, key, text, frac=None):
+        it = self.items[key]
+        it['detail'].configure(text=text, foreground=SUB)
+        if text: it['detail'].pack(anchor='w')
+        if frac is not None:
+            if not it['shown_bar']: it['bar'].pack(fill='x', pady=(4, 2)); it['shown_bar'] = True
+            it['bar'].set(frac)
+
+    def active_key(self):
+        return next((k for k, _ in SUBS[self.n] if self.items[k]['state'] == 'active'), None)
+
+    def finish(self, ok):
+        for k, _ in SUBS[self.n]:
+            it = self.items[k]
+            if ok: self.mark(it, 'done'); it['detail'].pack_forget(); it['bar'].pack_forget(); it['shown_bar'] = False
+            elif it['state'] == 'active': self.mark(it, 'fail')
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('JVC NZ Aperture Sweeper'); self.configure(bg=BG)
-        self.geometry('1260x880'); self.minsize(1100, 820)
+        self.geometry('1280x930'); self.minsize(1120, 860)
         self.proc = None; self.q = queue.Queue(); self.busy = False; self.after_run = None; self.stopped = False; self.running = None
-        styles(self); icon(self)
-        try: self.iconbitmap(default=os.path.join(HERE, 'icon.ico'))    # sharper in the taskbar than the drawn one
+        self.quiet = False; self.pending = None; self.proj = None; self.shown = None; self.angle = 0; self.ap_times = []
+        styles(self)
+        try: self.iconbitmap(default=os.path.join(HERE, 'icon.ico'))
         except tk.TclError: pass
         self.build(); dark_title(self); self.after(60, lambda: dark_title(self))
         self.load_settings(); self.refresh()
-        self.after(100, self.pump); self.after(1000, self.tick)
+        self.after(100, self.pump); self.after(1000, self.tick); self.after(80, self.spin)
         if not read_config().get('projector') and not sweeper.SIM: self.after(400, self.open_settings)
         else: self.after(500, lambda: self.check(quiet=True))
         self.protocol('WM_DELETE_WINDOW', self.on_close)
 
     # ------------------------------------------------------------ layout
     def build(self):
-        root = ttk.Frame(self, padding=(20, 16, 20, 20)); root.pack(fill='both', expand=True)
-
-        head = ttk.Frame(root); head.pack(fill='x', pady=(0, 14))
-        t = ttk.Frame(head); t.pack(side='left')
-        ttk.Label(t, text='JVC NZ Aperture Sweeper', font=(F, 20, 'bold')).pack(anchor='w')
-        self.l_sub = ttk.Label(t, style='Hint.TLabel', font=(F, 10)); self.l_sub.pack(anchor='w')
-        self.pill = tk.Label(head, font=(F, 10, 'bold'), padx=14, pady=5, bd=0, cursor='hand2'); self.pill.pack(side='right', anchor='center')
-        self.pill.bind('<Button-1>', lambda e: self.check())
-        self.b_restore = ttk.Button(head, text='Put settings back', command=self.do_restore); self.b_restore.pack(side='right', padx=(0, 12))
-        self.b_stop = ttk.Button(head, text='■  Stop', style='Stop.TButton', command=self.stop); self.b_stop.pack(side='right', padx=(0, 8))
-        ttk.Button(head, text='⚙  Settings', command=self.open_settings).pack(side='right', padx=(0, 8))
-        self.b_open = ttk.Button(head, text='Open report', command=self.open_report); self.b_open.pack(side='right', padx=(0, 8))
-
-        body = ttk.Frame(root); body.pack(fill='both', expand=True)
-        left = ttk.Frame(body, width=440); left.pack(side='left', fill='y'); left.pack_propagate(False)
-        right = ttk.Frame(body); right.pack(side='left', fill='both', expand=True, padx=(16, 0))
-
+        root = tk.Frame(self, bg=BG, padx=22, pady=18); root.pack(fill='both', expand=True)
         self.v_proj, self.v_pgen, self.v_ccss = tk.StringVar(), tk.StringVar(), tk.StringVar(); self.l_pw = None
-        st = card(left, fill='both', expand=True)
-        ttk.Label(st, text='LD POWER 100 SINCE', style='Card.Section.TLabel').pack(anchor='w')
-        r = ttk.Frame(st, style='Card.TFrame'); r.pack(fill='x', pady=(6, 0))
+
+        head = tk.Frame(root, bg=BG); head.pack(fill='x', pady=(0, 16))
+        t = tk.Frame(head, bg=BG); t.pack(side='left')
+        lab(t, 'JVC NZ Aperture Sweeper', 'TLabel', font=(F, 20, 'bold')).pack(anchor='w')
+        self.l_sub = lab(t, '', 'Hint.TLabel', font=(F, 10)); self.l_sub.pack(anchor='w')
+        self.pill = RoundButton(head, '', self.check, bg=BG, height=32, radius=16, font=(F, 10, 'bold'), padx=16)
+        self.pill.pack(side='right')
+        self.b_restore = RoundButton(head, 'Put settings back', self.do_restore, bg=BG); self.b_restore.pack(side='right', padx=(0, 12))
+        self.b_stop = RoundButton(head, '■  Stop', self.stop, kind='danger', bg=BG); self.b_stop.pack(side='right', padx=(0, 8))
+        RoundButton(head, '⚙  Settings', self.open_settings, bg=BG).pack(side='right', padx=(0, 8))
+        self.b_open = RoundButton(head, 'Open report', self.open_report, bg=BG); self.b_open.pack(side='right', padx=(0, 8))
+
+        body = tk.Frame(root, bg=BG); body.pack(fill='both', expand=True)
+        left = tk.Frame(body, bg=BG, width=450); left.pack(side='left', fill='y'); left.pack_propagate(False)
+        right = tk.Frame(body, bg=BG); right.pack(side='left', fill='both', expand=True, padx=(16, 0))
+
+        sc = RoundCard(left, grow=True, pad=18); sc.pack(fill='both', expand=True); st = sc.inner
+        lab(st, 'LD POWER 100 SINCE', 'Card.Section.TLabel').pack(anchor='w')
+        r = tk.Frame(st, bg=CARD); r.pack(fill='x', pady=(6, 0))
         self.v_since = tk.StringVar()
-        ttk.Entry(r, textvariable=self.v_since, width=17, font=(F, 11)).pack(side='left')
-        ttk.Button(r, text='Now', command=lambda: (self.v_since.set(dt.datetime.now().strftime('%Y-%m-%d %H:%M')), self.update_pill())).pack(side='left', padx=8)
-        self.l_warm = ttk.Label(st, style='Card.Dim.TLabel', text='When LD Power was set to 100. Readings count after an hour.'); self.l_warm.pack(anchor='w', pady=(4, 0))
+        RoundEntry(r, self.v_since, width=170, font=(F, 11)).pack(side='left')
+        RoundButton(r, 'Now', lambda: self.v_since.set(dt.datetime.now().strftime('%Y-%m-%d %H:%M'))).pack(side='left', padx=8)
+        self.l_warm = lab(st, 'When LD Power was set to 100. Readings count after an hour.', 'Card.Dim.TLabel'); self.l_warm.pack(anchor='w', pady=(5, 0))
         self.v_since.trace_add('write', lambda *_: self.update_pill())
         tk.Frame(st, bg=LINE, height=1).pack(fill='x', pady=16)
+
         self.steps = {}
         def step(n, title, hint=None):
             self.steps[n] = Step(st, n, title, hint); return self.steps[n].row
         r = step(1, 'Meter on the screen', 'On its stand facing the screen, aimed at the middle of the window.')
-        self.b_screen = ttk.Button(r, text='Measure', command=self.do_screen); self.b_screen.pack(side='left')
+        self.b_screen = RoundButton(r, 'Measure', self.do_screen); self.b_screen.pack(side='left')
         r = step(2, 'Meter in the beam', 'Facing the lens with the diffuser on. The diffuser correction is made from these two readings. Leave the meter there.')
-        self.b_beam = ttk.Button(r, text='Measure', command=self.do_beam); self.b_beam.pack(side='left')
+        self.b_beam = RoundButton(r, 'Measure', self.do_beam); self.b_beam.pack(side='left')
         r = step(3, 'Sweep every aperture', 'White calibrated and contrast measured at each one, about 45 seconds apiece. The report is made at the end.')
+        w1 = tk.Frame(r, bg=CARD); w1.pack(fill='x')
+        lab(w1, 'Target white', 'Card.Hint.TLabel', width=12).pack(side='left')
+        self.v_wname = tk.StringVar(value='D65')
+        Segmented(w1, list(WHITES), self.v_wname, command=self.pick_white).pack(side='left')
+        w2 = tk.Frame(r, bg=CARD); w2.pack(fill='x', pady=(6, 0))
+        lab(w2, '', 'Card.Hint.TLabel', width=12).pack(side='left')
+        self.v_x, self.v_y = tk.StringVar(value='0.3127'), tk.StringVar(value='0.3290')
+        lab(w2, 'x', 'Card.Hint.TLabel').pack(side='left'); RoundEntry(w2, self.v_x, width=80).pack(side='left', padx=(6, 12))
+        lab(w2, 'y', 'Card.Hint.TLabel').pack(side='left'); RoundEntry(w2, self.v_y, width=80).pack(side='left', padx=(6, 0))
+        for v in (self.v_x, self.v_y): v.trace_add('write', lambda *_: self.match_white())
+        w3 = tk.Frame(r, bg=CARD); w3.pack(fill='x', pady=(6, 0))
+        lab(w3, 'Gains in', 'Card.Hint.TLabel', width=12).pack(side='left')
         self.v_temp = tk.StringVar(value='6500K')
-        ttk.Combobox(r, textvariable=self.v_temp, values=list(TEMPS), width=8, state='readonly').pack(side='left')
-        self.b_sweep = ttk.Button(r, text='Run sweep', command=self.do_sweep); self.b_sweep.pack(side='left', padx=8)
-        self.pb = ttk.Progressbar(self.steps[3].row.master, maximum=len(APS)); self.pb.pack(fill='x', pady=(10, 0))
-        self.l_corr = ttk.Label(self.steps[3].row.master, style='Card.Dim.TLabel', wraplength=340, justify='left'); self.l_corr.pack(anchor='w', pady=(6, 0))
-        ttk.Label(st, text='Projector checked when the app opens and before each measurement. Settings are put back after each one.',
-                  style='Card.Dim.TLabel', wraplength=380, justify='left').pack(side='bottom', anchor='w')
+        Segmented(w3, list(TEMPS), self.v_temp).pack(side='left')
+        w4 = tk.Frame(r, bg=CARD); w4.pack(fill='x', pady=(10, 0))
+        self.b_sweep = RoundButton(w4, 'Run sweep', self.do_sweep); self.b_sweep.pack(side='left')
+        self.l_corr = lab(w4, '', 'Card.Dim.TLabel', wraplength=230, justify='left'); self.l_corr.pack(side='left', padx=12)
 
-        tiles = ttk.Frame(right); tiles.pack(fill='x')
+        tiles = tk.Frame(right, bg=BG); tiles.pack(fill='x')
         self.tiles = {}
         for i, (k, cap) in enumerate((('done', 'APERTURES DONE'), ('c0', 'CONTRAST · OPEN'), ('c15', 'CONTRAST · CLOSED'), ('shift', 'DIFFUSER SHIFT'))):
-            c = card(tiles, side='left', fill='x', expand=True, padx=(0 if i == 0 else 12, 0))
-            ttk.Label(c, text=cap, style='Card.Section.TLabel').pack(anchor='w')
-            v = ttk.Label(c, text='—', style='Card.TLabel', font=(F, 20, 'bold')); v.pack(anchor='w', pady=(2, 0))
-            n = ttk.Label(c, text='', style='Card.Dim.TLabel'); n.pack(anchor='w')
+            c = RoundCard(tiles, width=60); c.pack(side='left', fill='x', expand=True, padx=(0 if i == 0 else 12, 0))
+            lab(c.inner, cap, 'Card.Section.TLabel').pack(anchor='w')
+            v = lab(c.inner, '—', font=(F, 20, 'bold')); v.pack(anchor='w', pady=(2, 0))
+            n = lab(c.inner, '', 'Card.Dim.TLabel'); n.pack(anchor='w')
             self.tiles[k] = (v, n)
 
-        ch = card(right, fill='x', pady=(14, 0))
-        ttk.Label(ch, text='CONTRAST BY APERTURE', style='Card.Section.TLabel').pack(anchor='w')
-        self.chart = tk.Canvas(ch, height=200, bg=CARD, highlightthickness=0); self.chart.pack(fill='x', pady=(6, 0))
+        ch = RoundCard(right); ch.pack(fill='x', pady=(14, 0))
+        lab(ch.inner, 'CONTRAST BY APERTURE', 'Card.Section.TLabel').pack(anchor='w')
+        self.chart = tk.Canvas(ch.inner, height=200, bg=CARD, highlightthickness=0); self.chart.pack(fill='x', pady=(6, 0))
         self.chart.bind('<Configure>', lambda e: self.draw_chart())
 
-        nb_card = tk.Frame(right, bg=CARD, highlightthickness=1, highlightbackground=LINE); nb_card.pack(fill='both', expand=True, pady=(14, 0))
-        self.nb = ttk.Notebook(nb_card); self.nb.pack(fill='both', expand=True, padx=2, pady=2)
-        tab1 = ttk.Frame(self.nb, style='Card.TFrame', padding=(10, 4, 10, 10)); tab2 = ttk.Frame(self.nb, style='Card.TFrame', padding=(10, 4, 10, 10))
-        self.nb.add(tab1, text='Apertures'); self.nb.add(tab2, text='Activity')
+        rc = RoundCard(right, grow=True); rc.pack(fill='both', expand=True, pady=(14, 0))
+        self.v_tab = tk.StringVar(value='Apertures')
+        Segmented(rc.inner, ['Apertures', 'Activity'], self.v_tab, command=self.show_tab).pack(anchor='w', pady=(0, 10))
+        self.tab1 = tk.Frame(rc.inner, bg=CARD); self.tab2 = tk.Frame(rc.inner, bg=CARD)
         cols = ('ap', 'gains', 'err', 'con', 'light', 'status')
-        self.tv = ttk.Treeview(tab1, columns=cols, show='headings')
+        self.tv = ttk.Treeview(self.tab1, columns=cols, show='headings')
         for c, h, w in zip(cols, ('APERTURE', 'GAINS R · G · B', 'WHITE ERROR', 'CONTRAST', 'LIGHT', 'STATUS'), (80, 130, 120, 110, 70, 200)):
             self.tv.heading(c, text=h, anchor='center' if c != 'status' else 'w'); self.tv.column(c, width=w, anchor='center' if c != 'status' else 'w')
         self.tv.tag_configure('odd', background='#1a2029'); self.tv.tag_configure('todo', foreground=DIM)
-        sb1 = ttk.Scrollbar(tab1, command=self.tv.yview); self.tv.configure(yscrollcommand=sb1.set)
+        sb1 = ttk.Scrollbar(self.tab1, command=self.tv.yview); self.tv.configure(yscrollcommand=sb1.set)
         self.tv.pack(side='left', fill='both', expand=True); sb1.pack(side='left', fill='y')
-        self.log = tk.Text(tab2, wrap='word', font=('Cascadia Mono', 9), relief='flat', bg=FIELD, fg='#c9d1d9', insertbackground=INK,
-                           padx=10, pady=8, state='disabled', highlightthickness=0, bd=0)
+        lf = RoundCard(self.tab2, bg=CARD, fill=FIELD, radius=10, pad=10, grow=True, outline=FIELD); lf.pack(fill='both', expand=True)
+        self.log = tk.Text(lf.inner, wrap='word', font=('Cascadia Mono', 9), relief='flat', bg=FIELD, fg='#c9d1d9', insertbackground=INK,
+                           state='disabled', highlightthickness=0, bd=0)
         for tag, col in (('cmd', ACCENT), ('err', RED), ('warn', AMBER), ('ok', GREEN)): self.log.tag_configure(tag, foreground=col)
-        sb2 = ttk.Scrollbar(tab2, command=self.log.yview); self.log.configure(yscrollcommand=sb2.set)
+        sb2 = ttk.Scrollbar(lf.inner, command=self.log.yview); self.log.configure(yscrollcommand=sb2.set)
         self.log.pack(side='left', fill='both', expand=True); sb2.pack(side='left', fill='y')
+        self.show_tab('Apertures')
+
+    def show_tab(self, name):
+        self.v_tab.set(name)
+        (self.tab2 if name == 'Apertures' else self.tab1).pack_forget()
+        (self.tab1 if name == 'Apertures' else self.tab2).pack(fill='both', expand=True)
+
+    def pick_white(self, name):
+        x, y = WHITES[name]; self.v_x.set('%.4f' % x); self.v_y.set('%.4f' % y)
+
+    def match_white(self):
+        try: x, y = float(self.v_x.get()), float(self.v_y.get())
+        except ValueError: self.v_wname.set(''); return
+        self.v_wname.set(next((n for n, (a, b) in WHITES.items() if abs(a - x) < 5e-5 and abs(b - y) < 5e-5), ''))
 
     # ------------------------------------------------------------ dialogs (dark, in place of the system's white ones)
-    def dialog(self, title, text, buttons=('OK',), kind='info'):
+    def _dlg(self, title, color=ACCENT):
         d = tk.Toplevel(self); d.title(title); d.configure(bg=CARD); d.transient(self); d.resizable(False, False)
-        f = ttk.Frame(d, style='Card.TFrame', padding=20); f.pack(fill='both', expand=True)
-        col = {'error': RED, 'warn': AMBER}.get(kind, ACCENT)
-        tk.Frame(f, bg=col, height=3, width=60).pack(anchor='w', pady=(0, 12))
-        ttk.Label(f, text=title, style='Card.Title.TLabel', font=(F, 12, 'bold')).pack(anchor='w')
-        ttk.Label(f, text=text, style='Card.TLabel', wraplength=420, justify='left').pack(anchor='w', pady=(6, 16))
-        res = {'v': None}; bb = ttk.Frame(f, style='Card.TFrame'); bb.pack(anchor='e')
+        f = tk.Frame(d, bg=CARD, padx=24, pady=22); f.pack(fill='both', expand=True)
+        strip = tk.Canvas(f, width=56, height=4, bg=CARD, highlightthickness=0); strip.pack(anchor='w', pady=(0, 14))
+        strip.create_image(0, 0, image=rimg(56, 4, 2, color), anchor='nw')
+        lab(f, title, 'Card.Title.TLabel', font=(F, 13, 'bold')).pack(anchor='w')
+        return d, f
+
+    def dialog(self, title, text, buttons=('OK',), kind='info'):
+        d, f = self._dlg(title, {'error': RED, 'warn': AMBER}.get(kind, ACCENT))
+        lab(f, text, wraplength=430, justify='left').pack(anchor='w', pady=(8, 18))
+        res = {'v': None}; bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e')
         for i, b in enumerate(reversed(buttons)):
-            ttk.Button(bb, text=b, style='Accent.TButton' if i == 0 else 'TButton',
-                       command=lambda b=b: (res.update(v=b), d.destroy())).pack(side='right', padx=(8, 0))
+            RoundButton(bb, b, lambda b=b: (res.update(v=b), d.destroy()), kind='primary' if i == 0 else 'secondary').pack(side='right', padx=(8, 0))
         d.bind('<Return>', lambda *_: (res.update(v=buttons[-1]), d.destroy())); d.bind('<Escape>', lambda *_: d.destroy())
         self.place_over(d); dark_title(d); d.grab_set(); self.wait_window(d)
         return res['v'] == buttons[-1] and len(buttons) > 1 or (len(buttons) == 1)
@@ -263,30 +466,28 @@ class App(tk.Tk):
         if not quiet: self.say('Settings saved.', 'ok')
 
     def open_settings(self):
-        d = tk.Toplevel(self); d.title('Settings'); d.configure(bg=CARD); d.transient(self); d.resizable(False, False)
-        f = ttk.Frame(d, style='Card.TFrame', padding=22); f.pack(fill='both', expand=True)
-        tk.Frame(f, bg=ACCENT, height=3, width=60).grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 12))
-        ttk.Label(f, text='Settings', style='Card.Title.TLabel', font=(F, 12, 'bold')).grid(row=1, column=0, columnspan=3, sticky='w', pady=(0, 10))
+        d, f = self._dlg('Settings')
+        g = tk.Frame(f, bg=CARD); g.pack(fill='x', pady=(10, 0))
         saved = (self.v_proj.get(), self.v_pgen.get(), self.v_ccss.get())
         rows = (('Projector address', self.v_proj, 'Network control on in the projector\'s menu'),
                 ('PGenerator address', self.v_pgen, 'The receiver must be on its input when measuring'),
                 ('CCSS file', self.v_ccss, 'The correction for your projector and meter'))
-        for r, (lab, var, hint) in enumerate(rows):
-            ttk.Label(f, text=lab, style='Card.TLabel').grid(row=2 + 2 * r, column=0, sticky='w', pady=(6, 0))
-            ttk.Entry(f, textvariable=var, width=46).grid(row=2 + 2 * r, column=1, sticky='we', pady=(6, 0), padx=(14, 0))
-            ttk.Label(f, text=hint, style='Card.Dim.TLabel').grid(row=3 + 2 * r, column=1, sticky='w', padx=(14, 0))
-        ttk.Button(f, text='Browse…', command=self.browse_ccss).grid(row=6, column=2, padx=(8, 0), pady=(6, 0))
-        ttk.Label(f, text='Password', style='Card.TLabel').grid(row=8, column=0, sticky='w', pady=(14, 0))
-        pw = ttk.Frame(f, style='Card.TFrame'); pw.grid(row=8, column=1, sticky='w', padx=(14, 0), pady=(14, 0))
-        self.l_pw = ttk.Label(pw, style='Card.Dim.TLabel'); self.l_pw.pack(side='left')
-        ttk.Button(pw, text='Set password…', command=lambda: (self.save_settings(quiet=True), self.ask_password())).pack(side='left', padx=12)
+        for r, (text, var, hint) in enumerate(rows):
+            lab(g, text).grid(row=2 * r, column=0, sticky='w', pady=(8, 0))
+            RoundEntry(g, var, width=380).grid(row=2 * r, column=1, sticky='w', pady=(8, 0), padx=(16, 0))
+            lab(g, hint, 'Card.Dim.TLabel').grid(row=2 * r + 1, column=1, sticky='w', padx=(18, 0))
+        RoundButton(g, 'Browse…', self.browse_ccss).grid(row=4, column=2, padx=(8, 0), pady=(8, 0))
+        lab(g, 'Password').grid(row=6, column=0, sticky='w', pady=(16, 0))
+        pw = tk.Frame(g, bg=CARD); pw.grid(row=6, column=1, sticky='w', padx=(16, 0), pady=(16, 0))
+        self.l_pw = lab(pw, '', 'Card.Dim.TLabel'); self.l_pw.pack(side='left')
+        RoundButton(pw, 'Set password…', lambda: (self.save_settings(quiet=True), self.ask_password())).pack(side='left', padx=12)
         self.show_pw()
-        bb = ttk.Frame(f, style='Card.TFrame'); bb.grid(row=9, column=0, columnspan=3, sticky='e', pady=(22, 0))
+        bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e', pady=(24, 0))
         def cancel():
             for v, x in zip((self.v_proj, self.v_pgen, self.v_ccss), saved): v.set(x)
             d.destroy()
-        ttk.Button(bb, text='Cancel', command=cancel).pack(side='right')
-        ttk.Button(bb, text='Save', style='Accent.TButton', command=lambda: (self.save_settings(), d.destroy())).pack(side='right', padx=8)
+        RoundButton(bb, 'Cancel', cancel).pack(side='right')
+        RoundButton(bb, 'Save', lambda: (self.save_settings(), d.destroy(), self.check(quiet=True)), kind='primary').pack(side='right', padx=8)
         d.bind('<Escape>', lambda *_: cancel()); d.protocol('WM_DELETE_WINDOW', cancel)
         self.place_over(d); dark_title(d); d.grab_set()
         return d
@@ -301,16 +502,13 @@ class App(tk.Tk):
 
     def ask_password(self, then=None):
         self.save_settings(quiet=True)
-        if not sweeper.JVC_HOST: self.dialog('Projector password', 'Enter the projector\'s address first.'); return
-        d = tk.Toplevel(self); d.title('Projector password'); d.configure(bg=CARD); d.transient(self); d.resizable(False, False)
-        f = ttk.Frame(d, style='Card.TFrame', padding=20); f.pack()
-        tk.Frame(f, bg=ACCENT, height=3, width=60).pack(anchor='w', pady=(0, 12))
-        ttk.Label(f, text='Projector password', style='Card.Title.TLabel', font=(F, 12, 'bold')).pack(anchor='w')
-        ttk.Label(f, text='The network password for the projector at %s' % sweeper.JVC_HOST, style='Card.Hint.TLabel').pack(anchor='w', pady=(2, 0))
-        v = tk.StringVar(); e = ttk.Entry(f, textvariable=v, show='•', width=40, font=(F, 11)); e.pack(fill='x', pady=12); e.focus_set()
-        msg = ttk.Label(f, style='Card.Dim.TLabel', wraplength=360,
-                        text='Kept in %s once the projector accepts it. Never written to a file.' % sweeper.keystore_name()); msg.pack(anchor='w')
-        bb = ttk.Frame(f, style='Card.TFrame'); bb.pack(anchor='e', pady=(14, 0))
+        if not sweeper.JVC_HOST: self.dialog('Projector password', 'Enter the projector\'s address in Settings first.'); return
+        d, f = self._dlg('Projector password')
+        lab(f, 'The network password for the projector at %s' % sweeper.JVC_HOST, 'Card.Hint.TLabel').pack(anchor='w', pady=(2, 0))
+        v = tk.StringVar(); e = RoundEntry(f, v, width=380, show='•', font=(F, 11), height=38); e.pack(anchor='w', pady=12); e.entry.focus_set()
+        msg = lab(f, 'Kept in %s once the projector accepts it. Never written to a file.' % sweeper.keystore_name(), 'Card.Dim.TLabel', wraplength=380)
+        msg.pack(anchor='w')
+        bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e', pady=(16, 0))
         def ok(*_):
             pw = v.get()
             if not pw: return
@@ -326,25 +524,32 @@ class App(tk.Tk):
             d.destroy(); self.show_pw()
             self.say('Password accepted by the projector%s.' % (' and saved in ' + sweeper.keystore_name() if r == 'saved' else ' (no password store here: not saved)'), 'ok')
             if then: then()
-        ttk.Button(bb, text='Cancel', command=d.destroy).pack(side='right')
-        ttk.Button(bb, text='Save', style='Accent.TButton', command=ok).pack(side='right', padx=8)
+        RoundButton(bb, 'Cancel', d.destroy).pack(side='right')
+        d.save_button = RoundButton(bb, 'Save', ok, kind='primary'); d.save_button.pack(side='right', padx=8); d.entry_widget = e.entry
         d.bind('<Return>', ok); d.bind('<Escape>', lambda *_: d.destroy())
         self.place_over(d); dark_title(d); d.grab_set()
 
     # ------------------------------------------------------------ running steps
     def chain(self, cmds, done=None, step=None):
         """run several commands one after the other, then done"""
-        if not cmds: return done() if done else None
+        if not cmds:
+            if step: self.steps[step].finish(True)
+            return done() if done else None
         self.run(cmds[0], done=lambda: self.chain(cmds[1:], done, step), step=step)
 
     def run(self, args, done=None, retry=None, step=None, quiet=False):
         if self.busy:
-            if getattr(self, 'quiet', False) and not quiet:     # a background check is running: go right after it
+            if self.quiet and not quiet:                        # a background check is running: go right after it
                 self.pending = lambda: self.run(args, done, retry, step, quiet)
             return
-        self.quiet = quiet
         self.save_settings(quiet=True)
-        self.busy = True; self.stopped = False; self.running = step; self.refresh()
+        self.quiet = quiet; self.busy = True; self.stopped = False
+        if step and self.shown != step:                         # this step's own list of what it does
+            for n, s in self.steps.items(): s.show_subs(n == step)
+            self.shown = step
+        if step and self.running != step:                       # a fresh start of this step (not its next command)
+            self.steps[step].reset(); self.ap_times = []
+        self.running = step; self.refresh()
         self.say('\n› ' + ' '.join(args), 'cmd')
         env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
         self.proc = subprocess.Popen([PY, os.path.join(HERE, 'sweeper.py'), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -356,12 +561,39 @@ class App(tk.Tk):
         threading.Thread(target=reader, args=(self.proc,), daemon=True).start()
         self.after_run = (done, retry or (lambda: self.run(args, done, step=step, quiet=quiet)))
 
+    def progress(self, line):
+        """»stage|i|n|detail from the tool: move the running step's list along"""
+        st = self.steps.get(self.running)
+        if not st: return
+        key, i, n, detail = (line[1:].split('|', 3) + ['', '', ''])[:4]
+        keys = [k for k, _ in SUBS[st.n]]
+        if key in keys:
+            st.activate(key)
+            frac = (int(i) / int(n)) if i and n else None
+            if key == 'aperture' and i and n:
+                k, tot = int(i), int(n)
+                if not self.ap_times or self.ap_times[-1][0] != k: self.ap_times.append((k, time.time()))
+                left = ''
+                if len(self.ap_times) >= 2 and k < tot:
+                    per = (self.ap_times[-1][1] - self.ap_times[0][1]) / (self.ap_times[-1][0] - self.ap_times[0][0])
+                    left = '  ·  about %d min left' % max(1, round(per * (tot - k) / 60))
+                detail = '%s%s' % (detail, left)
+                frac = k / tot
+            elif key == 'read' and i and n: detail = '%s  ·  %s of %s' % (detail, i, n)
+            st.detail(key, detail, frac)
+        else:                                                   # a part of the active one (reading during the sweep, ...)
+            a = st.active_key()
+            if a:
+                extra = ('reading red, green and blue once ' + detail) if key == 'primaries' else detail
+                st.detail(a, extra + (('  ·  %s of %s' % (i, n)) if key == 'read' and i and n else ''))
+
     def pump(self):
         try:
             while True:
                 kind, val = self.q.get_nowait()
                 if kind == 'call': val()
                 elif kind == 'line':
+                    if val.startswith('\u00bb'): self.progress(val); continue
                     self.out.append(val)
                     tag = ('err' if val.split(':')[0] in ('PROJECTOR', 'METER', 'PATTERN GENERATOR') else
                            'warn' if ('WARNING' in val or 'NOTE' in val) else 'ok' if ('DONE' in val or val.startswith('Saved') or 'put back' in val) else None)
@@ -371,24 +603,38 @@ class App(tk.Tk):
         except queue.Empty: pass
         self.after(100, self.pump)
 
+    def spin(self):
+        """turn the spinner of whatever is happening"""
+        self.angle = (self.angle + 30) % 360
+        st = self.steps.get(self.running)
+        if st:
+            k = st.active_key()
+            if k: st.mark(st.items[k], 'active', self.angle)
+        self.after(80, self.spin)
+
     def finished(self, code):
+        step = self.running
         self.busy = False; self.proc = None; self.running = None
-        pending, self.pending = getattr(self, 'pending', None), None
+        pending, self.pending = self.pending, None
         if pending and self.quiet:                              # the background check is over: start what was asked for
             self.finished_quiet(code); return pending()
         done, retry = self.after_run or (None, None)
-        self.refresh()
-        if self.stopped: return
+        if self.stopped:
+            if step: self.steps[step].finish(False)
+            self.refresh(); return
         if code == 0:
+            self.running = step if done else None               # keep the step lit while the next command of it starts
             if done: done()
-            return
+            if not self.busy: self.running = None
+            self.refresh(); return
         err = next((l for l in reversed(self.out) if l.split(':')[0] in ('PROJECTOR', 'METER', 'PATTERN GENERATOR')), None)
         if err and 'NEEDS PASSWORD' in err:
-            self.ask_password(then=retry); return
+            self.refresh(); self.ask_password(then=retry); return
+        if step: self.steps[step].finish(False)
         if err and err.startswith('PROJECTOR'): self.proj = ('err', err.split(': ', 1)[-1])
         self.refresh()
         if self.quiet: return
-        self.nb.select(1)
+        self.show_tab('Activity')
         what = err.split(':')[0].title() if err else 'Something went wrong'
         self.dialog(what, err.split(': ', 1)[-1] if err else (self.out[-1] if self.out else 'It stopped with an error.'), kind='error')
 
@@ -411,10 +657,10 @@ class App(tk.Tk):
         else: self.proc.kill()
 
     def on_close(self):
-        if self.busy and not self.dialog('Quit', 'A step is running. Stop it, put the projector settings back and quit?', ('Keep going', 'Quit'), 'warn'): return
+        if self.busy and not self.quiet and not self.dialog('Quit', 'A step is running. Stop it, put the projector settings back and quit?', ('Keep going', 'Quit'), 'warn'): return
         if self.proc:
             self.kill()
-            if self.session(): subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=60)
+            if self.session() and not self.quiet: subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=60)
         self.destroy()
 
     # ------------------------------------------------------------ the steps
@@ -424,7 +670,6 @@ class App(tk.Tk):
             info = [l.strip() for l in self.out if l.startswith('  ')]
             warn = [l.split('WARNING: ', 1)[1] for l in info if 'WARNING' in l]
             self.proj = ('warn', ' '.join(warn)) if warn else ('ok', info[0].split(' (')[0] if info else 'projector')
-            self.refresh()
         self.run(['check'], done, quiet=quiet)
 
     def since_ok(self):
@@ -453,12 +698,17 @@ class App(tk.Tk):
         self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam'], ['fit']], step=2)
 
     def do_sweep(self):
+        try:
+            x, y = float(self.v_x.get()), float(self.v_y.get()); assert 0.2 < x < 0.5 and 0.2 < y < 0.5
+        except (ValueError, AssertionError):
+            self.dialog('Target white', 'The target white is two numbers, x and y, like 0.3127 and 0.3290 for D65.'); return
         if not self.since_ok() or not self.warm_ok(): return
         def done():
-            if self.dialog('Sweep finished', 'Every aperture is calibrated and measured, and the projector settings are put back.', ('Close', 'Open report')):
+            if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector settings are put back.'
+                           % sweeper.target_name([x, y]), ('Close', 'Open report')):
                 self.open_report()
         self.chain(self.session_cmds(lambda S: not S or len(S.get('sweep', {})) == len(APS)) +
-                   [['sweep', '--temp', TEMPS[self.v_temp.get()]], ['report']], done, step=3)
+                   [['sweep', '--temp', TEMPS[self.v_temp.get()], '--white', '%.4f,%.4f' % (x, y)], ['report']], done, step=3)
 
     def do_restore(self): self.run(['restore'])
 
@@ -468,7 +718,7 @@ class App(tk.Tk):
         for f in ('report.png', 'report.html'):
             p = os.path.join(sweeper.SESS_DIR, S['name'], f)
             if os.path.exists(p): os.startfile(p); return
-        self.dialog('Report', 'Make the report first.')
+        self.dialog('Report', 'There is no report yet.')
 
     # ------------------------------------------------------------ state
     def session(self):
@@ -492,13 +742,14 @@ class App(tk.Tk):
         self.update_pill(); self.after(30000, self.tick)
 
     def update_pill(self):
-        m = self.warm_min({'ld100_since': self.v_since.get().strip()}); p = getattr(self, 'proj', None)
-        if self.busy: text, fg, bg = '●  Measuring…', '#9cc5f5', ACCENT_D
+        m = self.warm_min({'ld100_since': self.v_since.get().strip()}); p = self.proj
+        if self.busy and not self.quiet: text, fg, bg = '●  Measuring…', '#9cc5f5', ACCENT_D
+        elif self.busy: text, fg, bg = '●  Checking the projector…', SUB, BTN
         elif p and p[0] == 'err': text, fg, bg = '●  Projector not answering · retry', RED, '#3a1d20'
         elif m is None: text, fg, bg = '●  Enter the LD Power time', SUB, BTN
         elif m < sweeper.WARM_MIN: text, fg, bg = '●  Warming up · %d min to go' % (sweeper.WARM_MIN - m), AMBER, '#3a2c17'
         else: text, fg, bg = '●  Ready · LD 100 for %d min' % m, GREEN, '#173a20'
-        self.pill.configure(text=text, fg=fg, bg=bg)
+        self.pill.configure(text=text, colors=(bg, bg, fg))
         if m is not None and hasattr(self, 'l_warm'):
             self.l_warm.configure(text=('%d min at LD Power 100: ready to measure' % m) if m >= sweeper.WARM_MIN else
                                   ('%d min at LD Power 100: readings count in %d min' % (m, sweeper.WARM_MIN - m)), foreground=GREEN if m >= sweeper.WARM_MIN else AMBER)
@@ -506,42 +757,43 @@ class App(tk.Tk):
     def refresh(self):
         S = self.session() or {}
         has = bool(S); B = S.get('baseline', {}); F = S.get('sweep', {})
-        fitted = bool(S.get('fit')) or os.path.exists(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'))
+        shared = os.path.exists(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'))
+        fitted = bool(S.get('fit')) or shared
         report = has and os.path.exists(os.path.join(sweeper.SESS_DIR, S['name'], 'report.png'))
-        p = getattr(self, 'proj', None)
+        p = self.proj
         sub = {'ok': ('%s · connected' % (p or ('', ''))[1], GREEN), 'warn': ('⚠ ' + (p or ('', ''))[1], AMBER), 'err': ((p or ('', ''))[1], RED)}.get((p or [None])[0])
         self.l_sub.configure(text=sub[0] if sub else 'Diffuser correction, white calibration and contrast at every lens aperture', foreground=sub[1] if sub else SUB)
         if has and not self.v_since.get(): self.v_since.set(S.get('ld100_since', ''))
-        shared = os.path.exists(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'))
         done = {1: 'screen' in B, 2: 'beam' in B and bool(S.get('fit')), 3: len(F) == len(APS)}
         able = {1: True, 2: 'screen' in B, 3: fitted}
         btns = {1: self.b_screen, 2: self.b_beam, 3: self.b_sweep}
         nxt = next((n for n in (1, 2, 3) if able[n] and not done[n]), None)
         if nxt == 1 and shared and not has: nxt = 3
+        busy = self.busy and not self.quiet
         for n, st in self.steps.items():
             st.set('run' if self.running == n else 'done' if done[n] else 'ready' if able[n] else 'locked')
-            btns[n].configure(state='normal' if able[n] and not self.busy else 'disabled', style='Accent.TButton' if n == nxt else 'TButton')
+            st.show_hint(not (done[n] and self.shown and self.shown != n))     # room for the running step's list
+            btns[n].configure(state='normal' if able[n] and not busy else 'disabled', kind='primary' if n == nxt else 'secondary')
         if S.get('fit'): self.l_corr.configure(text='Uses the diffuser correction made in this session.')
         elif shared:
             try:
                 with open(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'), encoding='utf8') as f: made = json.load(f).get('made', '')[:16]
             except (OSError, ValueError): made = ''
-            self.l_corr.configure(text='Uses the saved diffuser correction from %s. Steps 1 and 2 make a new one.' % made)
-        else: self.l_corr.configure(text='')
-        self.b_open.configure(state='normal' if report and not self.busy else 'disabled')
-        self.b_restore.configure(state='normal' if has and not self.busy else 'disabled')
-        self.b_stop.configure(state='normal' if self.busy else 'disabled')
-        # tiles
+            self.l_corr.configure(text='Uses the saved diffuser correction from %s.' % made)
+        else: self.l_corr.configure(text='Needs steps 1 and 2 first.')
+        self.b_open.configure(state='normal' if report and not busy else 'disabled')
+        self.b_restore.configure(state='normal' if has and not busy else 'disabled')
+        self.b_stop.configure(state='normal' if busy else 'disabled')
         f0, fl = F.get('0'), F.get(str(APS[-1]))
         tile = lambda k, v, n='': (self.tiles[k][0].configure(text=v), self.tiles[k][1].configure(text=n))
-        tile('done', '%d / %d' % (len(F), len(APS)), 'calibrated to D65' if F else 'after the sweep')
+        tn = sweeper.target_name(S.get('target') or sweeper.D65)
+        tile('done', '%d / %d' % (len(F), len(APS)), ('calibrated to %s' % tn) if F else 'after the sweep')
         tile('c0', '{:,}:1'.format(f0['contrast']) if f0 and f0['contrast'] else '—', 'aperture 0')
         tile('c15', '{:,}:1'.format(fl['contrast']) if fl and fl['contrast'] else '—', 'aperture %d' % APS[-1])
         if S.get('fit'):
             m = max(S['fit']['check'], key=lambda r: r['diffuser_shift_dE'])
             tile('shift', '%.1f → 0' % m['diffuser_shift_dE'], 'largest, on %s (dE ITP)' % m['color'])
         else: tile('shift', '—', 'after steps 1 and 2')
-        # table
         self.tv.delete(*self.tv.get_children())
         w0 = (f0 or {}).get('W', [0, 0])[1]
         for i, ap in enumerate(APS):
@@ -550,37 +802,33 @@ class App(tk.Tk):
                                                               '{:,}:1'.format(f['contrast']) if f['contrast'] else '—',
                                                               '%.0f%%' % (100 * f['W'][1] / w0) if w0 else '', f['status']))
             else: self.tv.insert('', 'end', tags=tags + ['todo'], values=(ap, '', '', '', '', ''))
-        self.pb.configure(value=len(F))
         self.F = F; self.draw_chart(); self.update_pill()
 
     def draw_chart(self):
-        c = self.chart; c.delete('all'); F = getattr(self, 'F', {})
+        c = self.chart; c.delete('all'); D = getattr(self, 'F', {})
         w, h = max(c.winfo_width(), 300), int(c['height']); L, R, T, B = 64, 16, 14, 28
         X = lambda i: L + i * (w - L - R) / (len(APS) - 1)
-        for i, ap in enumerate(APS): c.create_text(X(i), h - 10, text=str(ap), fill=DIM, font=(F_, 9))
-        pts = [(i, F[str(ap)]['contrast']) for i, ap in enumerate(APS) if str(ap) in F and F[str(ap)]['contrast']]
+        for i, ap in enumerate(APS): c.create_text(X(i), h - 10, text=str(ap), fill=DIM, font=(F, 9))
+        pts = [(i, D[str(ap)]['contrast']) for i, ap in enumerate(APS) if str(ap) in D and D[str(ap)]['contrast']]
         if not pts:
             c.create_line(L, h - B, w - R, h - B, fill=LINE)
-            c.create_text((L + w - R) / 2, (h - B) / 2, text='Contrast shows here as each aperture is done', fill=DIM, font=(F_, 10)); return
+            c.create_text((L + w - R) / 2, (h - B) / 2, text='Contrast shows here as each aperture is done', fill=DIM, font=(F, 10)); return
         hi = max(v for _, v in pts) * 1.15; e = 10 ** math.floor(math.log10(hi)); step = next(m * e for m in (1, 2, 2.5, 5, 10) if hi / (m * e) <= 4)
         top = step * math.ceil(hi / step); Y = lambda v: T + (top - v) / top * (h - T - B)
         v = 0
         while v <= top + 1e-9:
             c.create_line(L, Y(v), w - R, Y(v), fill=LINE if v else '#3a424e')
-            c.create_text(L - 10, Y(v), text='{:,.0f}'.format(v), fill=DIM, anchor='e', font=(F_, 9)); v += step
+            c.create_text(L - 10, Y(v), text='{:,.0f}'.format(v), fill=DIM, anchor='e', font=(F, 9)); v += step
         xy = [(X(i), Y(v)) for i, v in pts]
         if len(xy) > 1:
             c.create_polygon(*[q for p in xy for q in p], xy[-1][0], Y(0), xy[0][0], Y(0), fill='#17304f', outline='')
-            c.create_line(*[q for p in xy for q in p], fill=ACCENT, width=3, smooth=False, capstyle='round', joinstyle='round')
-        for (x, y), (i, v) in zip(xy, pts):
-            c.create_oval(x - 4.5, y - 4.5, x + 4.5, y + 4.5, fill=ACCENT, outline=CARD, width=2)
-        x, y = xy[-1]; c.create_text(x, y - 14, text='{:,}'.format(pts[-1][1]), fill=INK, font=(F_, 9, 'bold'), anchor='s' if x < w - 60 else 'se')
+            c.create_line(*[q for p in xy for q in p], fill=ACCENT, width=3, capstyle='round', joinstyle='round')
+        for x, y in xy: c.create_image(x, y, image=small_dot(), anchor='center')
+        x, y = xy[-1]; c.create_text(x, y - 14, text='{:,}'.format(pts[-1][1]), fill=INK, font=(F, 9, 'bold'), anchor='s' if x < w - 60 else 'se')
 
     def say(self, text, tag=None):
         self.log.configure(state='normal'); self.log.insert('end', text + '\n', tag or ()); self.log.see('end'); self.log.configure(state='disabled')
 
-
-F_ = F
 
 if __name__ == '__main__':
     App().mainloop()

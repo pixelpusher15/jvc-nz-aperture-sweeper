@@ -1,7 +1,7 @@
 # JVC NZ Aperture Sweeper
 
 Measures a JVC DLA-NZ series laser projector at every lens aperture (0 to -15) at LD Power 100. It
-calibrates white to D65 at each one, then records contrast and light. It needs only the projector, a
+calibrates white to D65 (or any x, y) at each one, then records contrast and light. It needs only the projector, a
 PGenerator, an i1 Display Pro with ArgyllCMS's spotread, and a CCSS file for your model. No Home
 Assistant: the tool drives the projector over JVC's own network control.
 
@@ -20,7 +20,15 @@ Double-click `app.pyw` (or a shortcut to it). Enter when LD Power was set to 100
 
 1. **Meter on the screen**: press Measure.
 2. **Meter in the beam**, diffuser on: press Measure. The diffuser correction is made from these two.
-3. **Sweep every aperture**: press Run sweep. The report is made at the end.
+3. **Sweep every aperture**: choose the target white and press Run sweep. The report is made at the end.
+
+While a step runs, the parts it does on its own are listed under it (connecting, setting up, each
+reading, putting the settings back, the correction, the report), each ticked off as it finishes, with a
+progress bar for the readings and the apertures and an estimate of the time left.
+
+**Target white** is any x, y you type, with D65, D60, D55 and DCI one click away. **Gains in** is the
+projector's color temperature whose gains are adjusted (6500K, or Custom1 if the projector won't take
+gain changes in 6500K).
 
 The rest happens by itself: the projector is checked when the app opens and before each measurement,
 a session starts when needed, and the projector settings are put back after each step. Once a
@@ -40,7 +48,7 @@ The app runs `sweeper.py` for each step, so everything below also works from a c
 
 ## Setting up
 
-1. Install Python 3, then numpy and keyring (`pip install -r requirements.txt`).
+1. Install Python 3, then numpy, keyring and pillow (`pip install -r requirements.txt`).
 2. Fill in the settings in the app, or copy `config.example.json` to `config.json` and fill it in. git
    leaves `config.json` out.
 

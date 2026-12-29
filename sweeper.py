@@ -7,7 +7,7 @@ Plain-language guide: README.md next to this file.
 1. baseline --pos screen   meter on the screen (spotread -p), aperture 0, High Bright: white, red, green, blue
 2. baseline --pos beam     meter in the beam facing the lens, diffuser on (spotread -a): the same four
 3. fit                     one 3x3 correction that turns diffuser readings into screen readings
-4. sweep                   meter still in the beam: at every aperture, calibrate white to D65 with
+4. sweep                   meter still in the beam: at every aperture, calibrate white to D65 (or --white x,y) with
                            Gain red/green/blue (each change checked with a new reading), then contrast
 5. report / restore        results.csv, report.html, report.png / settings put back as they were
 
@@ -87,12 +87,25 @@ def _itp(v):
     return np.array([(l + m) / 2, .5 * (6610 * l - 13613 * m + 7003 * s) / 4096, (17933 * l - 17390 * m - 543 * s) / 4096])
 def dE(a, b): return 720 * float(np.linalg.norm(_itp(np.asarray(a, float)) - _itp(np.asarray(b, float))))
 def xyz_of_xy(x, y, Y=1.0): return np.array([x / y * Y, Y, (1 - x - y) / y * Y])
-D65_XYZ = xyz_of_xy(*D65)
 def xy(v): v = np.asarray(v, float); s = v.sum(); return (v[0] / s, v[1] / s) if s > 0 else (0.0, 0.0)
-def white_dE(v):
-    """color error of a white, brightness left out: both scaled to 100 nits"""
+D65_XYZ = xyz_of_xy(*D65)
+TARGET = list(D65)                          # the white to calibrate to; sweep --white x,y changes it
+def target_xyz(): return xyz_of_xy(*TARGET)
+def target_name(t=None):
+    t = t or TARGET
+    named = {(0.3127, 0.3290): 'D65', (0.3324, 0.3474): 'D55', (0.3217, 0.3378): 'D60', (0.2831, 0.2971): 'D93', (0.3140, 0.3510): 'DCI'}
+    for k, n in named.items():
+        if abs(k[0] - t[0]) < 5e-5 and abs(k[1] - t[1]) < 5e-5: return n
+    return 'x %.4f, y %.4f' % tuple(t)
+def white_dE(v, t=None):
+    """color error of a white against the target, brightness left out: both scaled to 100 nits"""
     v = np.asarray(v, float)
-    return dE(v / v[1] * 100, D65_XYZ * 100) if v[1] > 0 else float('nan')
+    return dE(v / v[1] * 100, xyz_of_xy(*(t or TARGET)) * 100) if v[1] > 0 else float('nan')
+
+def prog(stage, i='', n='', detail=''):
+    """a progress line for the app: »stage|i|n|detail"""
+    print('\u00bb%s|%s|%s|%s' % (stage, i, n, detail), flush=True)
+PATTERN_WORDS = dict(W='white', R='red', G='green', B='blue', K='black')
 def dE_scaled(a, b, ref_Y):
     k = 100 / ref_Y
     return dE(np.asarray(a) * k, np.asarray(b) * k)
@@ -115,6 +128,7 @@ def sim_read(pos):
     black = P.sum(1) / (24000 * (1 + .1 * a))
     v = P @ (rgb * f) + black
     if pos == 'beam': v = 42 * _SIM_DIFF @ v
+    time.sleep(float(os.environ.get('SWEEP_SIM_READ', 0)))   # to watch the app's progress in a test
     return list(v * (1 + rng.normal(0, .0008, 3)))
 
 # ---------------------------------------------------------------- pattern generator
@@ -387,16 +401,21 @@ def warm(S):
     if m < 0: return m, '  WARNING: the LD Power 100 start time is in the future; check --ld100-since.'
     return m, ('' if m >= WARM_MIN else '  WARNING: only %d min at LD Power 100; readings count after %d.' % (m, WARM_MIN))
 
-def measure(S, m, ctx, names, M=None, settle=2.5):
+def measure(S, m, ctx, names, M=None, settle=2.5, stage=None, detail=''):
     """read the patterns in order; raw XYZ goes in the session, corrected values come back"""
     out = {}
-    for n in names:
+    for i, n in enumerate(names):
+        if stage == 'read': prog('read', i + 1, len(names), 'reading %s' % PATTERN_WORDS[n])
+        elif stage: prog(stage, *stage_count(), '%s · reading %s' % (detail, PATTERN_WORDS[n]))
         show(n); nap(settle + (1.0 if n == 'K' else 0))
         raw = m.read()
         S['readings'].append(dict(t=now(), pattern=n, xyz=raw, **ctx))
         out.setdefault(n, []).append(M @ np.array(raw) if M is not None else np.array(raw))
     show('K')
     return out
+
+_count = [0, 0]
+def stage_count(): return _count
 
 def remember_before(S, j, temp):
     """gains are kept per color temperature: note them before this tool first changes them"""
@@ -410,10 +429,10 @@ def check_laser(S, st):
 
 # ---------------------------------------------------------------- white calibration math
 def next_gains(P, W, g, p):
-    """P: primaries (columns); W: white read at gains g. Gains that bring white to D65, brightest channel at 0.
+    """P: primaries (columns); W: white read at gains g. Gains that bring white to the target, brightest channel at 0.
     Only the primaries' colors matter here, not their brightness, so P can come from any aperture."""
     c = np.linalg.solve(P, W)
-    t = np.linalg.solve(P, D65_XYZ)
+    t = np.linalg.solve(P, target_xyz())
     if np.any(c <= 0) or np.any(t <= 0): raise ValueError('primaries do not add up to white; check the meter position')
     k = (256 + np.array(g, float)) * (t / c) ** (1 / p)
     return [int(x) for x in np.clip(np.round(256 * k / k.max() - 256), GAIN_MIN, GAIN_MAX)]
@@ -431,6 +450,7 @@ def p_now(S): return float(np.median(S['p_samples'])) if len(S['p_samples']) >= 
 # ---------------------------------------------------------------- commands
 def cmd_check(a):
     print('projector %s:%d' % (JVC_HOST, JVC_PORT), '(simulated)' if SIM else '')
+    prog('connect', detail=JVC_HOST)
     j = Jvc()
     try:
         st = projector_state(j)
@@ -456,6 +476,7 @@ def cmd_new(a):
     try: dt.datetime.strptime(a.ld100_since, '%Y-%m-%d %H:%M')
     except ValueError: sys.exit('--ld100-since must look like "2026-12-29 18:30"')
     if os.path.exists(sess_path(a.name)): sys.exit('session %s exists already' % a.name)
+    prog('connect', detail=JVC_HOST)
     j = Jvc()
     try: st = projector_state(j)
     finally: j.close()
@@ -474,19 +495,26 @@ def cmd_new(a):
 
 def cmd_baseline(a):
     S = load(); _sim['pos'] = a.pos
+    prog('connect', detail=JVC_HOST)
     j = Jvc()
     try:
         st = projector_state(j); check_laser(S, st)
+        prog('setup', detail='aperture 0, High Bright')
         remember_before(S, j, j.temp())
         j.set_temp(TEMPS['highbright']); remember_before(S, j, TEMPS['highbright'])
         moved = j.aperture() != 0
         j.set_aperture(0)
         g = j.gains()
-    finally: j.close()
-    nap(APERTURE_WAIT if moved else 2)
-    m = Meter(a.pos)
-    try: r = measure(S, m, dict(step='baseline', pos=a.pos, ap=0, temp='09', gains=g), ['W', 'R', 'G', 'B'] * 2)   # twice, averaged
-    finally: m.close(); save(S)
+        nap(APERTURE_WAIT if moved else 2)
+        m = Meter(a.pos)
+        try: r = measure(S, m, dict(step='baseline', pos=a.pos, ap=0, temp='09', gains=g), ['W', 'R', 'G', 'B'] * 2, stage='read')   # twice, averaged
+        finally: m.close(); show('K'); save(S)
+    finally:
+        if not a.keep:
+            prog('restore')
+            try: restore(S, j)
+            except JvcError as e: print('RESTORE FAILED: %s\nRun restore again.' % e)
+        j.close()
     W1, W2 = r['W']
     mins, warn = warm(S)
     S['baseline'][a.pos] = dict(t=now(), minutes_at_ld100=round(mins), gains=g, drift_pct=round(abs(W2[1] / W1[1] - 1) * 100, 2),
@@ -508,6 +536,7 @@ def four_color(L, Sc):
 
 def cmd_fit(a):
     S = load(); B = S['baseline']
+    prog('fit')
     if not ('screen' in B and 'beam' in B): sys.exit('Both baselines are needed first (screen, then beam).')
     gap = (dt.datetime.strptime(B['beam']['t'], '%Y-%m-%d %H:%M:%S') - dt.datetime.strptime(B['screen']['t'], '%Y-%m-%d %H:%M:%S')).total_seconds() / 60
     L = [np.array(B['beam'][n]) for n in 'RGBW']; Sc = [np.array(B['screen'][n]) for n in 'RGBW']
@@ -540,34 +569,46 @@ def load_matrix(S):
 def cmd_sweep(a):
     S = load(); M, src = load_matrix(S); _sim['pos'] = 'beam'
     temp = TEMPS[a.temp]
+    if a.white:
+        try: TARGET[:] = [float(v) for v in a.white.split(',')]; assert len(TARGET) == 2 and 0 < TARGET[0] < .8 and 0 < TARGET[1] < .9
+        except (ValueError, AssertionError): sys.exit('--white is the target white as x,y, like 0.3127,0.3290')
     aps = [int(x) for x in a.apertures.split(',')] if a.apertures else APERTURES
     if any(ap not in APERTURES for ap in aps): sys.exit('apertures run from 0 to %d (set "aperture_min" in config.json for another range)' % APERTURES[-1])
-    todo = [ap for ap in aps if a.redo or str(ap) not in S['sweep']]
+    same = lambda f: all(abs(u - v) < 5e-5 for u, v in zip(f.get('target', D65), TARGET))
+    todo = [ap for ap in aps if a.redo or str(ap) not in S['sweep'] or not same(S['sweep'][str(ap)])]   # another target: measure again
     if not todo: sys.exit('Every aperture asked for is done already (use --redo to measure again).')
-    print('sweep at %s, diffuser correction from %s, %d apertures: %s' % (TEMP_NAMES[temp], src, len(todo), gstr(todo)))
+    tn = target_name()
+    print('sweep at %s to %s, diffuser correction from %s, %d apertures: %s' % (TEMP_NAMES[temp], tn, src, len(todo), gstr(todo)))
+    S['target'] = list(TARGET)
+    prog('connect', detail=JVC_HOST)
     j = Jvc(); m = None
     try:
         st = projector_state(j); check_laser(S, st)
+        prog('gaintest', detail='in %s' % TEMP_NAMES[temp])
         remember_before(S, j, j.temp())
         j.set_temp(temp); remember_before(S, j, temp)
         g = j.gains()                          # prove gains can be changed here, before any measuring: one step and back
         j.set_gains([x + 1 if x < 0 else x - 1 for x in g]); j.set_gains(g)
         m = Meter('beam')
         P = None
-        for ap in todo:
+        for k, ap in enumerate(todo):
+            _count[:] = [k, len(todo)]; here = 'aperture %d' % ap
+            prog('aperture', k, len(todo), '%s · moving the aperture' % here)
             moved = j.aperture() != ap
             j.set_aperture(ap); nap(APERTURE_WAIT if moved else 2)
             rounds = []; g = j.gains(); status = None
             ctx = lambda: dict(step='sweep', pos='beam', ap=ap, temp=temp, gains=list(g))
             if P is None or 'primaries' not in S:
-                r = measure(S, m, ctx(), ['W', 'R', 'G', 'B'], M)
+                prog('primaries', detail='at %s' % here)
+                r = measure(S, m, ctx(), ['W', 'R', 'G', 'B'], M, stage='read')
                 S['primaries'] = dict(ap=ap, temp=temp, gains=list(g), **{n: r[n][0].tolist() for n in 'RGB'})
                 W = r['W'][0]
             else:
-                W = measure(S, m, ctx(), ['W'], M)['W'][0]
+                W = measure(S, m, ctx(), ['W'], M, stage='aperture', detail=here)['W'][0]
             P = np.array([S['primaries'][n] for n in 'RGB']).T
             while True:
                 e = white_dE(W); rounds.append(dict(gains=list(g), W=W.tolist(), dE=round(e, 3)))
+                prog('aperture', k, len(todo), '%s · round %d · white error %.2f' % (here, len(rounds), e))
                 x, y = xy(W)
                 print('  aperture %3d  gains %-12s white x %.4f y %.4f  Y %8.2f  error %.2f' % (ap, gstr(g), x, y, W[1], e))
                 if e < DE_OK: status = 'calibrated'; break
@@ -575,23 +616,26 @@ def cmd_sweep(a):
                 if nxt == g: status = 'best the gain steps allow'; break
                 if len(rounds) >= MAX_ROUNDS: status = 'not calibrated after %d rounds' % MAX_ROUNDS; break
                 j.set_gains(nxt); W_old, g_old = W, g; g = nxt
-                W = measure(S, m, ctx(), ['W'], M)['W'][0]
+                W = measure(S, m, ctx(), ['W'], M, stage='aperture', detail='%s · gains %s' % (here, gstr(g)))['W'][0]
                 learn_p(S, P, W_old, g_old, W, g)
-            r = measure(S, m, ctx(), ['K', 'K', 'W'], M)
+            r = measure(S, m, ctx(), ['K', 'K', 'W'], M, stage='aperture', detail='%s · contrast' % here)
             K = np.mean(r['K'], 0); W2 = r['W'][0]; Wm = (W + W2) / 2
             con = Wm[1] / K[1] if K[1] > 0 else None
             mins, warn = warm(S)
             S['sweep'][str(ap)] = dict(t=now(), ap=ap, temp=temp, gains=list(g), status=status, rounds=rounds, minutes_at_ld100=round(mins),
                                        W=Wm.tolist(), K=K.tolist(), Ks=[v.tolist() for v in r['K']], contrast=round(con) if con else None,
-                                       white_dE=round(white_dE(Wm), 3), dE_start=rounds[0]['dE'], drift_pct=round(abs(W2[1] / W[1] - 1) * 100, 2))
+                                       white_dE=round(white_dE(Wm), 3), dE_start=rounds[0]['dE'], drift_pct=round(abs(W2[1] / W[1] - 1) * 100, 2),
+                                       target=list(TARGET))
             save(S)
             print('  aperture %3d  DONE (%s): gains %s, contrast %s:1, white moved %.1f%% during contrast%s'
                   % (ap, status, gstr(g), '{:,}'.format(round(con)) if con else 'n/a', S['sweep'][str(ap)]['drift_pct'], warn))
             if not con: print('  NOTE: black read 0 or less: below what the meter can read here.')
+        prog('aperture', len(todo), len(todo), 'all %d done' % len(todo))
     finally:
         if m: m.close()
         show('K'); save(S)
         if not a.keep:
+            prog('restore')
             try: restore(S, j)
             except JvcError as e: print('RESTORE FAILED: %s\nRun restore again.' % e)
         j.close()
@@ -660,6 +704,7 @@ def nice(hi):
 
 def cmd_report(a):
     S = load(); F = S['sweep']; d = os.path.join(SESS_DIR, S['name'])
+    prog('report')
     aps = sorted((int(k) for k in F), reverse=True)
     if not aps: sys.exit('Nothing swept yet.')
     W0 = F['0']['W'][1] if '0' in F else None
@@ -698,10 +743,10 @@ def cmd_report(a):
     when = (' Measured %d to %d minutes after LD Power was last changed.' % (min(mins), max(mins))) if min(mins) != max(mins) else ' Measured %d minutes after LD Power was last changed.' % mins[0]
     temp = TEMP_NAMES.get(F[str(aps[0])]['temp'], '')
     html = f'''<meta charset="utf-8"><style>{css}</style><h1>JVC {S.get('model', '')} at every lens aperture</h1>
-<p>LD Power 100, {temp}, white calibrated to D65 with Gain red, green and blue at each aperture. 10% window, i1 Display Pro in the beam with its diffuser, CCSS {S['ccss']} plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
+<p>LD Power 100, {temp}, white calibrated to {target_name(F[str(aps[0])].get('target', D65))} with Gain red, green and blue at each aperture. 10% window, i1 Display Pro in the beam with its diffuser, CCSS {S['ccss']} plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
 <h2>Contrast, full white window against full black</h2>{con}
 <div class="r"><div><h2>Light, % of aperture 0</h2>{light}</div>
-<div><h2>Gains that give D65</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>
+<div><h2>Gains that give {target_name(F[str(aps[0])].get('target', D65))}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>
 <div class="r"><div><h2>White error, dE ITP</h2>{leg([(DIM, 'On arriving at the aperture'), (BLUE, 'After calibration')])}{err}</div>
 <div style="width:720px"><h2>Diffuser correction</h2>{fit}</div></div>'''
     hp = os.path.join(d, 'report.html'); open(hp, 'w', encoding='utf8').write(html)
@@ -730,7 +775,9 @@ def main():
     p = sub.add_parser('check'); p.add_argument('--meter', choices=POS_FLAGS)
     p = sub.add_parser('new'); p.add_argument('name'); p.add_argument('--ld100-since', required=True)
     p = sub.add_parser('baseline'); p.add_argument('--pos', choices=POS_FLAGS, required=True)
+    p.add_argument('--keep', action='store_true', help='leave aperture 0 and High Bright set afterwards')
     p = sub.add_parser('sweep'); p.add_argument('--temp', choices=('6500k', 'custom1'), default='6500k')
+    p.add_argument('--white', help='target white as x,y (default D65: 0.3127,0.3290)')
     p.add_argument('--apertures'); p.add_argument('--redo', action='store_true')
     p.add_argument('--keep', action='store_true', help='leave the last aperture and gains set instead of putting the settings back')
     for n in ('fit', 'report', 'restore'): sub.add_parser(n)
