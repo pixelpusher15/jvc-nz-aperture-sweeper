@@ -23,15 +23,15 @@ Double-click `app.pyw` (or a shortcut to it). Enter when LD Power was set to 100
 3. **Sweep every aperture**: choose the target white and press Run sweep. The report is made at the end.
 
 While a step runs, the parts it does on its own are listed under it (connecting, setting up, each
-reading, putting the settings back, the correction, the report), each ticked off as it finishes, with a
+reading, putting the projector back, the correction, the report), each ticked off as it finishes, with a
 progress bar for the readings and the apertures and an estimate of the time left.
 
-**Target white** is any x, y you type, with D65, D60, D55 and DCI one click away. **Gains in** is the
-projector's color temperature whose gains are adjusted (6500K, or Custom1 if the projector won't take
-gain changes in 6500K).
+**Target white** is any x, y you type, with D65, D60, D55 and DCI one click away. **Change
+gains in** is the one color temperature whose gains the app changes, Custom1 or Custom2. The choice is
+remembered.
 
 The rest happens by itself: the projector is checked when the app opens and before each measurement,
-a session starts when needed, and the projector settings are put back after each step. Once a
+a session starts when needed, and the projector is put back as it was found after each step. Once a
 correction exists, a later run can go straight to step 3; steps 1 and 2 make a fresh one.
 
 The right side shows the results as they come in: contrast at the open and closed aperture, a
@@ -42,7 +42,9 @@ contrast chart, and a table of every aperture's gains, white error, contrast and
 - **Password:** if the projector has a network password, the app asks for it in a small box the first
   time it needs it (or use *Set password…* in Settings). Once the projector accepts it, it is kept in
   your system's password store and you are not asked again.
-- **Stop** ends a step at once and puts the projector settings back. Closing the window does the same.
+- **Stop** ends a step at once and puts the projector back as it was found. Closing the window does the
+  same. If that isn't possible (the projector lost its network, the computer crashed), the app offers to
+  do it the next time it opens, and *Put projector back* does it any time.
 
 The app runs `sweeper.py` for each step, so everything below also works from a command line.
 
@@ -87,13 +89,15 @@ Any setting can also be given as an environment variable: `SWEEP_` and the name 
    At the first aperture it also reads red, green and blue once in the sweep's color temperature. The
    gain math only needs the primaries' colors, and those don't change with aperture or gain.
    Each aperture starts from the gains the one before it ended on.
-5. **Restore.** When the sweep ends, or if it stops with an error, the tool puts back the aperture,
-   the color temperature and the gains it found at `new`. `--keep` leaves the last settings in place.
-   `restore` does it by hand.
+5. **Restore.** Every run notes the aperture and color temperature before its first change, and the gain
+   mode's own Correction and gains before touching them. When the run ends, or stops with an error, it
+   puts them back and reads each one to check. If it can't, it says so and keeps the note
+   (`sessions/projector-as-found.json`), so the next run or `restore` still can. `--keep` leaves the
+   last settings in place until `restore`.
 
-The tool changes only the aperture, Color Temp and Gain red/green/blue, and checks each change by
-reading it back: the projector ignores what it won't take, without saying so. It never touches the
-laser current and saves nothing to the projector's calibration memory.
+The tool changes only the aperture, Color Temp, and the Correction and gains of the one mode you choose.
+It checks each change by reading it back: the projector ignores what it won't take, without saying so.
+It never touches the laser current and saves nothing to the projector's calibration memory.
 
 ## Before a run
 
@@ -121,13 +125,16 @@ laser current and saves nothing to the projector's calibration memory.
   it is from the beam baseline to the end of the sweep.** Colors are right anywhere in the beam, but
   brightness figures are only right at that spot.
 
-## Gains in 6500K or Custom1
+## The gain mode
 
-JVC's specification says the gain commands work in Custom1 and Custom2 (and the HDR color
-temperatures). The menu lets you change gains in 6500K too, so the sweep tries 6500K first. Before it
-measures anything, it moves one gain a step and back. If the projector refuses, the tool stops and
-says so: run `sweep --temp custom1` instead. Custom1's own gains are noted first and put back at the
-end.
+High Bright is the projector's own white, with nothing taken away, but it has no gains. By JVC's
+specification only Custom1 and Custom2 (and the HDR color temperatures) do. So the sweep uses one of
+those two, sets its Correction to High Bright and its gains to 0, and works down from there. No other
+mode's gains are touched. As a check, the first white is compared with High Bright's from the baseline.
+
+Some projectors may not say what a custom mode's Correction is. The tool then leaves it alone, because it
+couldn't put it back, and asks you to set it to High Bright in the projector's menu (in the app, a box
+says how; on the command line, add `--correction-ready` once it is set). You then set it back yourself.
 
 ## Time
 
@@ -142,13 +149,13 @@ is installed; `report.html` opens in any browser.
 | Command | What it does |
 |---|---|
 | `check [--meter screen\|beam]` | Projector settings, pattern generator, meter files; with `--meter`, one white reading |
-| `new NAME --ld100-since "2026-12-29 18:30"` | Starts a session and notes the settings to put back |
+| `new NAME --ld100-since "2026-12-29 18:30"` | Starts a session |
 | `baseline --pos screen` | Screen baseline |
 | `baseline --pos beam` | Beam baseline |
 | `fit` | The diffuser correction, with how far the diffuser moves each color |
-| `sweep [--temp 6500k\|custom1] [--apertures 0,-1,-2] [--redo] [--keep]` | Calibrate white and measure contrast at each aperture. Apertures already done are skipped unless `--redo` |
+| `sweep [--mode custom1\|custom2] [--white x,y] [--apertures 0,-1,-2] [--redo] [--keep]` | Calibrate white and measure contrast at each aperture. Apertures already done to the same target in the same mode are skipped unless `--redo` |
 | `report` | `results.csv`, `report.html` and `report.png` in the session folder |
-| `restore` | Puts the settings back by hand |
+| `restore` | Puts the projector back as it was found, if a run could not |
 | `password [--forget]` | Enter or change the projector's network password, or remove the saved one |
 
 Sessions are saved in `sessions/<name>/` next to the script (git leaves that folder out): every raw

@@ -16,7 +16,7 @@ CONFIG = os.environ.get('SWEEP_CONFIG', os.path.join(HERE, 'config.json'))
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PY = sys.executable.replace('pythonw.exe', 'python.exe')
 APS = sweeper.APERTURES
-TEMPS = {'6500K': '6500k', 'Custom1': 'custom1'}
+MODES = {'Custom1': 'custom1', 'Custom2': 'custom2'}    # the one mode whose gains are changed, from High Bright
 WHITES = {'D65': (0.3127, 0.3290), 'D60': (0.3217, 0.3378), 'D55': (0.3324, 0.3474), 'DCI': (0.3140, 0.3510)}
 
 # the report's palette
@@ -29,12 +29,12 @@ F = 'Segoe UI'
 # what each step does on its own, in order: (key the tool reports, what it is)
 SUBS = {
     1: [('connect', 'Connect to the projector'), ('setup', 'Aperture 0 and High Bright'),
-        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Put the projector settings back')],
+        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Put the projector back as it was found')],
     2: [('connect', 'Connect to the projector'), ('setup', 'Aperture 0 and High Bright'),
-        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Put the projector settings back'),
+        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Put the projector back as it was found'),
         ('fit', 'Make the diffuser correction')],
-    3: [('connect', 'Connect to the projector'), ('gaintest', 'Check the gains can be changed'),
-        ('aperture', 'Calibrate white and measure contrast'), ('restore', 'Put the projector settings back'),
+    3: [('connect', 'Connect to the projector'), ('gaintest', 'Set the gain mode to High Bright, gains at 0'),
+        ('aperture', 'Calibrate white and measure contrast'), ('restore', 'Put the projector back as it was found'),
         ('report', 'Make the report')],
 }
 
@@ -336,7 +336,7 @@ class App(tk.Tk):
         self.l_sub = lab(t, '', 'Hint.TLabel', font=(F, 10)); self.l_sub.pack(anchor='w')
         self.pill = RoundButton(head, '', self.check, bg=BG, height=32, radius=16, font=(F, 10, 'bold'), padx=16)
         self.pill.pack(side='right')
-        self.b_restore = RoundButton(head, 'Put settings back', self.do_restore, bg=BG); self.b_restore.pack(side='right', padx=(0, 12))
+        self.b_restore = RoundButton(head, 'Put projector back', self.do_restore, bg=BG); self.b_restore.pack(side='right', padx=(0, 12))
         self.b_stop = RoundButton(head, '■  Stop', self.stop, kind='danger', bg=BG); self.b_stop.pack(side='right', padx=(0, 8))
         RoundButton(head, '⚙  Settings', self.open_settings, bg=BG).pack(side='right', padx=(0, 8))
         self.b_open = RoundButton(head, 'Open report', self.open_report, bg=BG); self.b_open.pack(side='right', padx=(0, 8))
@@ -364,19 +364,19 @@ class App(tk.Tk):
         self.b_beam = RoundButton(r, 'Measure', self.do_beam); self.b_beam.pack(side='left')
         r = step(3, 'Sweep every aperture', 'White calibrated and contrast measured at each one, about 45 seconds apiece. The report is made at the end.')
         w1 = tk.Frame(r, bg=CARD); w1.pack(fill='x')
-        lab(w1, 'Target white', 'Card.Hint.TLabel', width=12).pack(side='left')
+        lab(w1, 'Target white', 'Card.Hint.TLabel', width=14).pack(side='left')
         self.v_wname = tk.StringVar(value='D65')
         Segmented(w1, list(WHITES), self.v_wname, command=self.pick_white).pack(side='left')
         w2 = tk.Frame(r, bg=CARD); w2.pack(fill='x', pady=(6, 0))
-        lab(w2, '', 'Card.Hint.TLabel', width=12).pack(side='left')
+        lab(w2, '', 'Card.Hint.TLabel', width=14).pack(side='left')
         self.v_x, self.v_y = tk.StringVar(value='0.3127'), tk.StringVar(value='0.3290')
         lab(w2, 'x', 'Card.Hint.TLabel').pack(side='left'); RoundEntry(w2, self.v_x, width=80).pack(side='left', padx=(6, 12))
         lab(w2, 'y', 'Card.Hint.TLabel').pack(side='left'); RoundEntry(w2, self.v_y, width=80).pack(side='left', padx=(6, 0))
         for v in (self.v_x, self.v_y): v.trace_add('write', lambda *_: self.match_white())
         w3 = tk.Frame(r, bg=CARD); w3.pack(fill='x', pady=(6, 0))
-        lab(w3, 'Gains in', 'Card.Hint.TLabel', width=12).pack(side='left')
-        self.v_temp = tk.StringVar(value='6500K')
-        Segmented(w3, list(TEMPS), self.v_temp).pack(side='left')
+        lab(w3, 'Change gains in', 'Card.Hint.TLabel', width=14).pack(side='left')
+        self.v_mode = tk.StringVar(value='Custom1'); self.ready_modes = set(); self.offered = False
+        Segmented(w3, list(MODES), self.v_mode).pack(side='left')
         w4 = tk.Frame(r, bg=CARD); w4.pack(fill='x', pady=(10, 0))
         self.b_sweep = RoundButton(w4, 'Run sweep', self.do_sweep); self.b_sweep.pack(side='left')
         self.l_corr = lab(w4, '', 'Card.Dim.TLabel', wraplength=230, justify='left'); self.l_corr.pack(side='left', padx=12)
@@ -455,11 +455,12 @@ class App(tk.Tk):
     def load_settings(self):
         c = read_config()
         self.v_proj.set(c.get('projector', '')); self.v_pgen.set(c.get('pgenerator', '')); self.v_ccss.set(c.get('ccss', ''))
+        if c.get('gain_mode') in MODES: self.v_mode.set(c['gain_mode'])
         self.show_pw()
 
     def save_settings(self, quiet=False):
         c = read_config()
-        c.update(projector=self.v_proj.get().strip(), pgenerator=self.v_pgen.get().strip(), ccss=self.v_ccss.get().strip())
+        c.update(projector=self.v_proj.get().strip(), pgenerator=self.v_pgen.get().strip(), ccss=self.v_ccss.get().strip(), gain_mode=self.v_mode.get())
         with open(CONFIG, 'w', encoding='utf8') as f: json.dump(c, f, indent=2)
         importlib.reload(sweeper)
         self.show_pw()
@@ -621,7 +622,9 @@ class App(tk.Tk):
         done, retry = self.after_run or (None, None)
         if self.stopped:
             if step: self.steps[step].finish(False)
-            self.refresh(); return
+            self.refresh()
+            if sweeper.found_pending(): self.run(['restore'])
+            return
         if code == 0:
             self.running = step if done else None               # keep the step lit while the next command of it starts
             if done: done()
@@ -634,6 +637,13 @@ class App(tk.Tk):
         if err and err.startswith('PROJECTOR'): self.proj = ('err', err.split(': ', 1)[-1])
         self.refresh()
         if self.quiet: return
+        if err and 'SET CORRECTION' in err:
+            m = self.v_mode.get()
+            if self.dialog('Set %s to High Bright' % m, 'The projector does not say what %s is based on, so the app will not change that: it could not put it back.\n\n'
+                           'In the projector\'s menu, choose Color Temp %s, note its Correction, set it to High Bright, then choose your usual Color Temp again. '
+                           'Afterwards, set the Correction back yourself.' % (m, m), ('Cancel', 'It is set, run the sweep'), 'warn'):
+                self.ready_modes.add(m); self.do_sweep()
+            return
         self.show_tab('Activity')
         what = err.split(':')[0].title() if err else 'Something went wrong'
         self.dialog(what, err.split(': ', 1)[-1] if err else (self.out[-1] if self.out else 'It stopped with an error.'), kind='error')
@@ -647,9 +657,7 @@ class App(tk.Tk):
 
     def stop(self):
         if not self.proc: return
-        self.stopped = True; self.kill(); self.say('Stopped.', 'warn')
-        if self.session():
-            self.after(500, lambda: self.run(['restore']))
+        self.stopped = True; self.say('Stopped.', 'warn'); self.kill()      # finished() then puts the projector back
 
     def kill(self):
         """stop the step and anything it started (spotread holds the meter otherwise)"""
@@ -657,10 +665,15 @@ class App(tk.Tk):
         else: self.proc.kill()
 
     def on_close(self):
-        if self.busy and not self.quiet and not self.dialog('Quit', 'A step is running. Stop it, put the projector settings back and quit?', ('Keep going', 'Quit'), 'warn'): return
-        if self.proc:
-            self.kill()
-            if self.session() and not self.quiet: subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=60)
+        if self.busy and not self.quiet and not self.dialog('Quit', 'A step is running. Stop it, put the projector back as it was found and quit?', ('Keep going', 'Quit'), 'warn'): return
+        if self.proc: self.stopped = True; self.kill()
+        if sweeper.found_pending():
+            self.pill.configure(text='●  Putting the projector back…', colors=(ACCENT_D, ACCENT_D, '#9cc5f5')); self.update_idletasks()
+            try: subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=120, stdin=subprocess.DEVNULL, capture_output=True)
+            except subprocess.TimeoutExpired: pass
+            if sweeper.found_pending():
+                self.dialog('Projector not put back', 'The projector did not answer, so its settings are not back as they were found. They are noted: open this app again '
+                            'when the projector is on and it will offer to put them back.', kind='error')
         self.destroy()
 
     # ------------------------------------------------------------ the steps
@@ -670,7 +683,14 @@ class App(tk.Tk):
             info = [l.strip() for l in self.out if l.startswith('  ')]
             warn = [l.split('WARNING: ', 1)[1] for l in info if 'WARNING' in l]
             self.proj = ('warn', ' '.join(warn)) if warn else ('ok', info[0].split(' (')[0] if info else 'projector')
+            if sweeper.found_pending() and not self.offered: self.offered = True; self.after(200, self.offer_restore)
         self.run(['check'], done, quiet=quiet)
+
+    def offer_restore(self):
+        """an earlier run was cut off before the projector was put back"""
+        f = sweeper.found_pending()
+        if f and not self.busy and self.dialog('Put the projector back?', 'A run on %s did not finish, and the projector was not put back as it was found.' % f['t'][:16],
+                                               ('Not now', 'Put it back'), 'warn'): self.do_restore()
 
     def since_ok(self):
         since = self.v_since.get().strip()
@@ -704,11 +724,12 @@ class App(tk.Tk):
             self.dialog('Target white', 'The target white is two numbers, x and y, like 0.3127 and 0.3290 for D65.'); return
         if not self.since_ok() or not self.warm_ok(): return
         def done():
-            if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector settings are put back.'
+            if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector is back as it was found.'
                            % sweeper.target_name([x, y]), ('Close', 'Open report')):
                 self.open_report()
         self.chain(self.session_cmds(lambda S: not S or len(S.get('sweep', {})) == len(APS)) +
-                   [['sweep', '--temp', TEMPS[self.v_temp.get()], '--white', '%.4f,%.4f' % (x, y)], ['report']], done, step=3)
+                   [['sweep', '--mode', MODES[self.v_mode.get()], '--white', '%.4f,%.4f' % (x, y)] +
+                    (['--correction-ready'] if self.v_mode.get() in self.ready_modes else []), ['report']], done, step=3)
 
     def do_restore(self): self.run(['restore'])
 
@@ -782,7 +803,7 @@ class App(tk.Tk):
             self.l_corr.configure(text='Uses the saved diffuser correction from %s.' % made)
         else: self.l_corr.configure(text='Needs steps 1 and 2 first.')
         self.b_open.configure(state='normal' if report and not busy else 'disabled')
-        self.b_restore.configure(state='normal' if has and not busy else 'disabled')
+        self.b_restore.configure(state='normal' if sweeper.found_pending() and not busy else 'disabled')
         self.b_stop.configure(state='normal' if busy else 'disabled')
         f0, fl = F.get('0'), F.get(str(APS[-1]))
         tile = lambda k, v, n='': (self.tiles[k][0].configure(text=v), self.tiles[k][1].configure(text=n))
