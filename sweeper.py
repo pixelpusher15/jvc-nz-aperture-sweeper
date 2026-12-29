@@ -23,10 +23,12 @@ Commands (run from anywhere):
   sweep    [--temp 6500k|custom1] [--apertures 0,-1,...] [--redo] [--keep]
   report
   restore
+  password [--forget]                     enter (or remove) the projector's network password; it is kept in the
+                                          system's password store (Windows Credential Manager, macOS Keychain)
 Addresses and files are set in config.json next to this script (copy config.example.json).
 Set SWEEP_SIM=1 to run everything against a simulated projector and meter.
 """
-import argparse, datetime as dt, hashlib, json, math, os, queue, re, shutil, socket, subprocess, sys, threading, time
+import argparse, datetime as dt, getpass, hashlib, json, math, os, queue, re, shutil, socket, subprocess, sys, threading, time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,7 +38,6 @@ SIM = os.environ.get('SWEEP_SIM') == '1'
 _AUTOCAL_SPOTREAD = r'C:\Program Files (x86)\JVCKENWOOD\Projector Calibration Software 14 v2.0\ArgyllCMS\spotread.exe'
 def _settings():
     c = dict(projector='', pgenerator='', ccss='', spotread='', model_name='', aperture_min=-15, password_style='hash',
-             password_file=os.path.join(os.path.expanduser('~'), '.jvc-nz-aperture-sweeper', 'projector-password.txt'),
              sessions=os.path.join(HERE, 'sessions'))
     f = os.environ.get('SWEEP_CONFIG', os.path.join(HERE, 'config.json'))
     if os.path.exists(f):
@@ -45,11 +46,11 @@ def _settings():
     for k in list(c):
         if os.environ.get('SWEEP_' + k.upper()): c[k] = os.environ['SWEEP_' + k.upper()]
     if not c['spotread']: c['spotread'] = shutil.which('spotread') or _AUTOCAL_SPOTREAD
-    for k in ('ccss', 'spotread', 'password_file', 'sessions'):
+    for k in ('ccss', 'spotread', 'sessions'):
         if c[k]: c[k] = os.path.expandvars(os.path.expanduser(c[k]))
     return c
 CFG = _settings()
-SESS_DIR, SPOTREAD, CCSS, PW_FILE = CFG['sessions'], CFG['spotread'], CFG['ccss'], CFG['password_file']
+SESS_DIR, SPOTREAD, CCSS = CFG['sessions'], CFG['spotread'], CFG['ccss']
 PGEN_HOST = CFG['pgenerator'] or ('pgenerator.sim' if SIM else '')
 JVC_HOST = CFG['projector'] or ('projector.sim' if SIM else '')
 JVC_PORT = 20554
@@ -148,11 +149,6 @@ class Jvc:
     def __init__(self):
         self.s = None; self.last = 0
         if not SIM: self._connect()
-    def _password(self):
-        pw = os.environ.get('SWEEP_PASSWORD')
-        if pw is None and PW_FILE and os.path.exists(PW_FILE):
-            pw = open(PW_FILE, encoding='utf8').read().strip()
-        return pw or None
     def _try(self, pw, style):
         try: self.s = socket.create_connection((need(JVC_HOST, 'the projector\'s address ("projector")'), JVC_PORT), timeout=5)
         except OSError as e: raise JvcError('no answer from the projector at %s:%d (%s). Is it on its network, with network control on?' % (JVC_HOST, JVC_PORT, e))
@@ -167,12 +163,27 @@ class Jvc:
         self.close()
         if ans == b'PJNAK': return False
         raise JvcError('unexpected login answer from the projector: %r' % ans)
-    def _connect(self):
-        pw = self._password()
-        style = (CFG['password_style'] if CFG['password_style'] in ('hash', 'plain') else 'hash') if pw else None
-        if self._try(pw, style): self.last = time.time(); return
-        if not pw: raise JvcError('the projector refused the login: it needs its network password. Put it in %s (one line, nothing else).' % PW_FILE)
-        raise JvcError('the projector refused the password (from %s).' % ('SWEEP_PASSWORD' if os.environ.get('SWEEP_PASSWORD') else PW_FILE))
+    def _connect(self, ask=False):
+        """log in with the saved password; if there is none or it is refused, ask for it (in a terminal) and save it"""
+        style = CFG['password_style'] if CFG['password_style'] in ('hash', 'plain') else 'hash'
+        from_env = os.environ.get('SWEEP_PASSWORD')
+        pw = from_env or (None if ask else saved_password())
+        if not ask and self._try(pw, style if pw else None): self.last = time.time(); return
+        if from_env: raise JvcError('the projector refused the password in SWEEP_PASSWORD.')
+        if not interactive():
+            raise JvcError('the projector needs its network password%s. Run this in a terminal (PowerShell) to enter it: python "%s" password'
+                           % (' and the saved one was refused' if pw else '', os.path.abspath(__file__)))
+        print('The projector at %s needs its network password%s.' % (JVC_HOST, ' (the saved one was refused)' if pw else ''))
+        for _ in range(3):
+            pw = getpass.getpass('Projector network password (not shown as you type): ')
+            if not pw: break
+            if self._try(pw, style):
+                self.last = time.time()
+                if save_password(pw): print('Saved in %s. You will not be asked again for this projector.' % keystore_name())
+                else: print('NOTE: no password store on this computer, so it was not saved; you will be asked each time.')
+                return
+            print('The projector refused that password.')
+        raise JvcError('no password the projector accepted.')
     def _exact(self, n, timeout=5):
         self.s.settimeout(timeout); b = b''
         while len(b) < n:
@@ -256,6 +267,39 @@ class Jvc:
             if _sim['temp'] == '09': return            # gains are fixed in High Bright
             if _sim['temp'] == '02' and os.environ.get('SWEEP_SIM_FIXED_6500') == '1': return
             _sim['gains'][_sim['temp']][('PMGR', 'PMGG', 'PMGB').index(cmd)] = _num(value)
+
+def interactive():
+    """a person at a terminal who can type the password (NUL and pipes don't count)"""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()): return False
+    if os.name == 'nt':
+        try:
+            import ctypes, msvcrt
+            return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()), ctypes.byref(ctypes.c_ulong())))
+        except Exception: return False
+    return True
+
+KEY_SERVICE = 'jvc-nz-aperture-sweeper'
+def _keyring():
+    try:
+        import keyring
+        from keyring.backends import fail
+        return None if isinstance(keyring.get_keyring(), fail.Keyring) else keyring
+    except Exception: return None
+def keystore_name():
+    return {'win32': 'Windows Credential Manager', 'darwin': 'the macOS Keychain'}.get(sys.platform, 'your system\'s password store')
+def saved_password():
+    k = _keyring()
+    try: return k.get_password(KEY_SERVICE, JVC_HOST) if k else None
+    except Exception: return None
+def save_password(pw):
+    k = _keyring()
+    if not k: return False
+    try: k.set_password(KEY_SERVICE, JVC_HOST, pw); return True
+    except Exception: return False
+def forget_password():
+    k = _keyring()
+    try: k.delete_password(KEY_SERVICE, JVC_HOST); return True
+    except Exception: return False
 
 def projector_state(j):
     st = dict(power=j.get('PW'))
@@ -558,6 +602,15 @@ def restore(S, j):
     print('Settings put back: aperture %d, color temperature %s, gains %s'
           % (b['aperture'], TEMP_NAMES.get(b['temp'], b['temp']), '; '.join('%s %s' % (TEMP_NAMES.get(t, t), gstr(g)) for t, g in b['gains'].items() if t != '09')))
 
+def cmd_password(a):
+    if a.forget:
+        print('Saved password for %s removed from %s.' % (JVC_HOST, keystore_name()) if forget_password() else 'No saved password for %s.' % JVC_HOST)
+        return
+    if SIM: print('(simulated projector: no password)'); return
+    j = Jvc.__new__(Jvc); j.s = None; j.last = 0
+    try: j._connect(ask=True)
+    finally: j.close()
+
 def cmd_restore(a):
     S = load(); j = Jvc()
     try: restore(S, j)
@@ -662,6 +715,7 @@ def main():
     p.add_argument('--apertures'); p.add_argument('--redo', action='store_true')
     p.add_argument('--keep', action='store_true', help='leave the last aperture and gains set instead of putting the settings back')
     for n in ('fit', 'report', 'restore'): sub.add_parser(n)
+    p = sub.add_parser('password'); p.add_argument('--forget', action='store_true', help='remove the saved password')
     argv = sys.argv[1:]                       # "--apertures -8,-9" would read as an option: glue it on
     for i in range(len(argv) - 1):
         if argv[i] == '--apertures': argv[i:i + 2] = ['--apertures=' + argv[i + 1], '']

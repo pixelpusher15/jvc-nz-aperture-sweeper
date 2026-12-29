@@ -16,7 +16,7 @@ your projector reports; please open an issue with the result if it is not an NZ5
 
 ## Setting up
 
-1. Install Python 3 and numpy (`pip install -r requirements.txt`).
+1. Install Python 3, then numpy and keyring (`pip install -r requirements.txt`).
 2. Copy `config.example.json` to `config.json` and fill it in. git leaves `config.json` out.
 
 | Setting | What it is |
@@ -27,7 +27,6 @@ your projector reports; please open an issue with the result if it is not an NZ5
 | `spotread` | Path to ArgyllCMS's `spotread`. Empty: the one on your PATH, else the one that comes with JVC's AutoCal |
 | `model_name` | Name for reports, if the tool doesn't know your model code (it shows a note if so) |
 | `aperture_min` | The lowest aperture, -15 on the models known so far |
-| `password_file` | Where the projector's network password is kept, if it has one (below) |
 | `password_style` | `hash` (the default) for newer models such as the NZ500 and NZ700; `plain` for the 2021 models such as the NZ7, NZ8 and NZ9, whose password login is a menu setting that sends it unscrambled. If one is refused, try the other |
 
 Any setting can also be given as an environment variable: `SWEEP_` and the name in capitals, such as
@@ -73,9 +72,12 @@ laser current and saves nothing to the projector's calibration memory.
 - AutoCal and HCFR closed: either one holds the meter.
 - **Home Assistant's JVC integration off** (or any other controller): the projector takes one
   network connection at a time and refuses the tool while another is connected.
-- **Network password.** If the projector has one, put it on one line in
-  `~/.jvc-nz-aperture-sweeper/projector-password.txt` (in Windows, `%USERPROFILE%\.jvc-nz-aperture-sweeper\`),
-  or wherever `password_file` says. Keep it out of any repository. The tool never prints or saves it.
+- **Network password.** If the projector has one, the tool asks for it the first time it connects
+  (run it in a terminal such as PowerShell; nothing shows as you type). Once the projector accepts it,
+  it is kept in your system's own password store: Windows Credential Manager, the macOS Keychain, or
+  the Linux keyring. It is never written to a file, printed or put in a session. If the projector
+  later refuses it, the tool asks again and replaces it. `password` enters or changes it on its own;
+  `password --forget` removes it.
 
 ## Placing the meter
 
@@ -114,6 +116,7 @@ is installed; `report.html` opens in any browser.
 | `sweep [--temp 6500k\|custom1] [--apertures 0,-1,-2] [--redo] [--keep]` | Calibrate white and measure contrast at each aperture. Apertures already done are skipped unless `--redo` |
 | `report` | `results.csv`, `report.html` and `report.png` in the session folder |
 | `restore` | Puts the settings back by hand |
+| `password [--forget]` | Enter or change the projector's network password, or remove the saved one |
 
 Sessions are saved in `sessions/<name>/` next to the script (git leaves that folder out): every raw
 reading, with its time, aperture, color temperature and gains, is in `session.json`. The latest

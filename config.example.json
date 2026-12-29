@@ -6,6 +6,5 @@
   "spotread": "",
   "model_name": "",
   "aperture_min": -15,
-  "password_file": "~/.jvc-nz-aperture-sweeper/projector-password.txt",
   "password_style": "hash"
 }
