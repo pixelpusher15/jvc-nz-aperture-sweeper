@@ -1,0 +1,641 @@
+#!/usr/bin/env python
+"""NZ500 aperture sweep: a diffuser correction, then white calibration and contrast at every aperture.
+
+Plain-language guide: README.md next to this file.
+
+1. baseline --pos screen   meter on the screen (spotread -p), aperture 0, High Bright: white, red, green, blue
+2. baseline --pos beam     meter in the beam facing the lens, diffuser on (spotread -a): the same four
+3. fit                     one 3x3 correction that turns diffuser readings into screen readings
+4. sweep                   meter still in the beam: at every aperture, calibrate white to D65 with
+                           Gain red/green/blue (each change checked with a new reading), then contrast
+5. report / restore        results.csv, report.html, report.png / settings put back as they were
+
+The NZ500 CCSS is used for every reading; the diffuser correction goes on top of it. Patterns are 10%
+windows from the PGenerator. The projector is driven over its own network control (TCP 20554), so no
+Home Assistant is needed; only one controller may be connected at a time.
+
+Commands (run from anywhere):
+  check    [--meter screen|beam]         projector, pattern generator, meter files; optionally one reading
+  new      NAME --ld100-since "YYYY-MM-DD HH:MM"   start a session; saves the settings to restore later
+  baseline --pos screen|beam
+  fit
+  sweep    [--temp 6500k|custom1] [--apertures 0,-1,...] [--redo] [--keep]
+  report
+  restore
+Set NZAP_SIM=1 to run everything against a simulated projector and meter.
+"""
+import argparse, datetime as dt, hashlib, json, math, os, queue, re, shutil, socket, subprocess, sys, threading, time
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SESS_DIR = os.environ.get('NZAP_DIR', os.path.join(HERE, 'sessions'))
+SPOTREAD = os.environ.get('NZAP_SPOTREAD', r'C:\Program Files (x86)\JVCKENWOOD\Projector Calibration Software 14 v2.0\ArgyllCMS\spotread.exe')
+CCSS = os.environ.get('NZAP_CCSS', os.path.join(os.environ.get('LOCALAPPDATA', ''), 'JvcAutoCalBettererPatch', 'Corrections', 'JVC_DLA-NZ500_Laser100.ccss'))
+PGEN_HOST = os.environ.get('NZAP_PGEN', '10.0.0.120')
+JVC_HOST = os.environ.get('NZAP_JVC', '10.0.0.208')
+JVC_PORT = 20554
+# The projector's network password, if it has one, is read from this file (or NZAP_JVC_PASSWORD).
+# Keep the file outside any repository. The tool never prints it or stores it.
+PW_FILE = os.environ.get('NZAP_JVC_PASSWORD_FILE', os.path.join(os.path.expanduser('~'), '.nz500-aperture', 'projector-password.txt'))
+EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+SIM = os.environ.get('NZAP_SIM') == '1'
+
+WINDOW = (1295, 683)                      # 10% of a 4096 x 2160 frame, as in the AutoCal work
+D65 = (0.3127, 0.3290)
+APERTURES = list(range(0, -16, -1))
+GAIN_MIN, GAIN_MAX = -255, 0
+POS_FLAGS = {'screen': ['-p'], 'beam': ['-a']}
+PATTERNS = dict(W=(255, 255, 255), R=(255, 0, 0), G=(0, 255, 0), B=(0, 0, 255), K=(0, 0, 0))
+TEMPS = {'6500k': '02', 'custom1': '0A', 'highbright': '09'}
+TEMP_NAMES = {'00': '5500K', '02': '6500K', '04': '7500K', '08': '9300K', '09': 'High Bright', '0A': 'Custom1', '0B': 'Custom2',
+              '0C': 'HDR10', '14': 'HLG', '15': 'HDR10+'}
+DE_OK = 0.5        # white is done below this dE ITP
+MAX_ROUNDS = 6
+P_START = 2.2      # first guess for light vs gain: light ~ ((256+g)/256)^p; learned from the readings
+WARM_MIN = 60      # minutes at LD Power 100 before readings count
+APERTURE_WAIT = 5  # s for the aperture motor
+
+# ---------------------------------------------------------------- color math (as fast/gm.py)
+_M = np.array([[0.3592832590121217, 0.6976051147779502, -0.0358915932320290],
+               [-0.1920808463704993, 1.1004767970374321, 0.0753748658519118],
+               [0.0070797844607479, 0.0748396662186362, 0.8433265453898765]])
+def _pq(n):
+    y = (max(n, 0) / 1e4) ** 0.1593017578125
+    return ((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y)) ** 78.84375
+def _itp(v):
+    l, m, s = [_pq(x) for x in _M @ v]
+    return np.array([(l + m) / 2, .5 * (6610 * l - 13613 * m + 7003 * s) / 4096, (17933 * l - 17390 * m - 543 * s) / 4096])
+def dE(a, b): return 720 * float(np.linalg.norm(_itp(np.asarray(a, float)) - _itp(np.asarray(b, float))))
+def xyz_of_xy(x, y, Y=1.0): return np.array([x / y * Y, Y, (1 - x - y) / y * Y])
+D65_XYZ = xyz_of_xy(*D65)
+def xy(v): v = np.asarray(v, float); s = v.sum(); return (v[0] / s, v[1] / s) if s > 0 else (0.0, 0.0)
+def white_dE(v):
+    """color error of a white, brightness left out: both scaled to 100 nits"""
+    v = np.asarray(v, float)
+    return dE(v / v[1] * 100, D65_XYZ * 100) if v[1] > 0 else float('nan')
+def dE_scaled(a, b, ref_Y):
+    k = 100 / ref_Y
+    return dE(np.asarray(a) * k, np.asarray(b) * k)
+
+def nap(sec):
+    if not SIM: time.sleep(sec)
+
+# ---------------------------------------------------------------- simulated projector and meter (NZAP_SIM=1)
+_sim = dict(pattern='K', ap=0, temp='02', gains={'02': [-4, -9, -22], '0A': [0, 0, 0], '09': [0, 0, 0]}, pos='screen')
+_SIM_P = np.array([[.62, .20, .17], [.30, .70, .07], [.01, .09, .98]])     # native primaries, columns R G B
+_SIM_TEMP = {'09': (1, 1, 1), '02': (.97, .93, .90), '0A': (.97, .93, .90)}   # what each color temperature does to the channels
+_SIM_DIFF = np.array([[1.012, .010, -.004], [.006, .995, .002], [-.003, .012, 1.045]])  # screen -> diffuser
+def sim_read(pos):
+    rng = np.random.default_rng(abs(hash((_sim['pattern'], _sim['ap'], str(_sim['gains']), pos, time.time_ns()))) % 2**32)
+    a = -_sim['ap']
+    P = _SIM_P * np.array([1 - .004 * a, 1, 1 + .009 * a]) * (1 - .045 * a) * 150 / 1.17
+    g = _sim['gains'][_sim['temp']] if _sim['temp'] != '09' else [0, 0, 0]
+    f = np.array(_SIM_TEMP[_sim['temp']]) * ((256 + np.array(g, float)) / 256) ** 1.6
+    rgb = np.array(PATTERNS[_sim['pattern']]) / 255.0
+    black = P.sum(1) / (24000 * (1 + .1 * a))
+    v = P @ (rgb * f) + black
+    if pos == 'beam': v = 42 * _SIM_DIFF @ v
+    return list(v * (1 + rng.normal(0, .0008, 3)))
+
+# ---------------------------------------------------------------- pattern generator
+def show(name):
+    _sim['pattern'] = name
+    if SIM: return
+    r, g, b = PATTERNS[name]
+    cmd = 'RGB=RECTANGLE;%d,%d;100;%d,%d,%d;0,0,0;-1,-1' % (*WINDOW, r, g, b)
+    try: s = socket.create_connection((PGEN_HOST, 85), timeout=5)
+    except OSError as e: raise PgenError(str(e))
+    try:
+        s.sendall(cmd.encode() + b'\x02\r'); buf = b''
+        while not buf.endswith(b'\x02\r'):
+            try: d = s.recv(4096)
+            except socket.timeout: break
+            if not d: break
+            buf += d
+    finally: s.close()
+class PgenError(RuntimeError): pass
+
+# ---------------------------------------------------------------- projector network control (JVC, TCP 20554)
+class JvcError(RuntimeError): pass
+
+def _hex4(v): return '%04X' % (int(v) & 0xFFFF)
+def _num(h):
+    v = int(h, 16)
+    return v - 0x10000 if v >= 0x8000 else v
+
+class Jvc:
+    """JVC's public commands: '!' sets, '?' reads; header 89 01, end 0A. One command at a time."""
+    def __init__(self):
+        self.s = None; self.last = 0
+        if not SIM: self._connect()
+    def _password(self):
+        pw = os.environ.get('NZAP_JVC_PASSWORD')
+        if pw is None and os.path.exists(PW_FILE):
+            pw = open(PW_FILE, encoding='utf8').read().strip()
+        return pw or None
+    def _connect(self):
+        try: self.s = socket.create_connection((JVC_HOST, JVC_PORT), timeout=5)
+        except OSError as e: raise JvcError('no answer from the projector at %s:%d (%s). Is it on its network, with network control on?' % (JVC_HOST, JVC_PORT, e))
+        hello = self._exact(5)
+        if hello == b'PJ_NG': raise JvcError('the projector is busy or another controller is connected. Turn off Home Assistant\'s JVC integration (and close AutoCal) for the run.')
+        if hello != b'PJ_OK': raise JvcError('unexpected greeting from the projector: %r' % hello)
+        pw = self._password()
+        if pw: self.s.sendall(b'PJREQ_' + hashlib.sha256((pw + 'JVCKWPJ').encode()).hexdigest().upper().encode())
+        else: self.s.sendall(b'PJREQ')
+        ans = self._exact(5)
+        if ans == b'PJNAK':
+            raise JvcError('the projector refused the login: it needs its network password. Put it in %s (one line, nothing else).' % PW_FILE if not pw
+                           else 'the projector refused the password in %s.' % (PW_FILE if not os.environ.get('NZAP_JVC_PASSWORD') else 'NZAP_JVC_PASSWORD'))
+        if ans != b'PJACK': raise JvcError('unexpected login answer from the projector: %r' % ans)
+        self.last = time.time()
+    def _exact(self, n, timeout=5):
+        self.s.settimeout(timeout); b = b''
+        while len(b) < n:
+            try: d = self.s.recv(n - len(b))
+            except socket.timeout: break
+            if not d: break
+            b += d
+        return b
+    def _line(self, timeout):
+        self.s.settimeout(timeout); b = b''
+        while not b.endswith(b'\n'):
+            try: d = self.s.recv(1)
+            except socket.timeout: return None
+            if not d: raise JvcError('the projector closed the connection')
+            b += d
+        return b
+    def _send(self, raw, want_value, timeout):
+        if time.time() - self.last > 40:          # the projector drops a connection after 60 s without a command
+            try:
+                self.s.sendall(b'!\x89\x01\x00\x00\n'); self._line(3)
+            except (OSError, JvcError): self.close(); self._connect()
+        self._drain()                             # a late ACK from an earlier set must not be taken for this one
+        try: self.s.sendall(raw)
+        except OSError: self.close(); self._connect(); self.s.sendall(raw)
+        ack = self._line(timeout); self.last = time.time()
+        if not want_value: return ack is not None
+        if ack is None: return None
+        end = time.time() + 3
+        while time.time() < end:
+            val = self._line(max(.1, end - time.time()))
+            if val is None: return None
+            if val.startswith(b'@\x89\x01'): return val[5:-1].decode('latin1')
+        return None
+    def _drain(self):
+        self.s.settimeout(0)
+        try:
+            while self.s.recv(256): pass
+        except (BlockingIOError, socket.timeout, OSError): pass
+    def get(self, cmd):
+        if SIM: return self._sim_get(cmd)
+        v = self._send(b'?\x89\x01' + cmd.encode() + b'\n', True, 3)
+        if v is None: raise JvcError('the projector did not answer the read %s' % cmd)
+        return v
+    def set(self, cmd, value, check=True, timeout=8):
+        """set, then read back: the projector ignores what it will not take, without saying so"""
+        if SIM: self._sim_set(cmd, value)
+        else: self._send(b'!\x89\x01' + cmd.encode() + value.encode() + b'\n', False, timeout)
+        if check:
+            back = self.get(cmd)
+            if back.upper() != value.upper(): return False
+        return True
+    # typed helpers
+    def aperture(self): return _num(self.get('PMLA'))
+    def set_aperture(self, ap):
+        if not self.set('PMLA', _hex4(ap)): raise JvcError('the projector did not take aperture %d (it reads %d)' % (ap, self.aperture()))
+    def temp(self): return self.get('PMCL').upper()
+    def set_temp(self, code):
+        if not self.set('PMCL', code): raise JvcError('the projector did not take color temperature %s (it reads %s)' % (TEMP_NAMES.get(code, code), TEMP_NAMES.get(self.temp(), self.temp())))
+    def gains(self): return [_num(self.get(c)) for c in ('PMGR', 'PMGG', 'PMGB')]
+    def set_gains(self, g):
+        for c, v in zip(('PMGR', 'PMGG', 'PMGB'), g):
+            if self._gain_now(c) == v: continue
+            if not self.set(c, _hex4(v)):
+                raise JvcError('the projector did not take gain %s %d in %s (it reads %s). JVC\'s spec allows gain changes only in '
+                               'Custom1/Custom2; run the sweep with --temp custom1.' % (c[-1], v, TEMP_NAMES.get(self.temp(), '?'), self._gain_now(c)))
+    def _gain_now(self, c): return _num(self.get(c))
+    def close(self):
+        if self.s:
+            try: self.s.close()
+            except OSError: pass
+            self.s = None
+    # simulated projector
+    def _sim_get(self, cmd):
+        g = _sim['gains'][_sim['temp']]
+        return {'PW': '1', 'SC': '1', 'PMPM': '03', 'PMPR': '03', 'PMGT': '08', 'PMDC': '0', 'PMCV': '00DB', 'MD': 'ILAFPJ -- D8A2',
+                'PMLA': _hex4(_sim['ap']), 'PMCL': _sim['temp'], 'PMGR': _hex4(g[0]), 'PMGG': _hex4(g[1]), 'PMGB': _hex4(g[2])}[cmd]
+    def _sim_set(self, cmd, value):
+        if cmd == 'PMLA': _sim['ap'] = _num(value)
+        elif cmd == 'PMCL': _sim['temp'] = value
+        elif cmd in ('PMGR', 'PMGG', 'PMGB'):
+            if _sim['temp'] == '09': return            # gains are fixed in High Bright
+            if _sim['temp'] == '02' and os.environ.get('NZAP_SIM_FIXED_6500') == '1': return
+            _sim['gains'][_sim['temp']][('PMGR', 'PMGG', 'PMGB').index(cmd)] = _num(value)
+
+def projector_state(j):
+    st = dict(power=j.get('PW'))
+    if st['power'] != '1': raise JvcError('the projector is not on (power state %s)' % st['power'])
+    for k, c in (('signal', 'SC'), ('picture_mode', 'PMPM'), ('color_profile', 'PMPR'), ('gamma', 'PMGT'), ('dynamic_control', 'PMDC'), ('laser_current', 'PMCV')):
+        try: st[k] = j.get(c)
+        except JvcError: st[k] = None
+    st['laser_current'] = _num(st['laser_current']) if st['laser_current'] else None
+    st['aperture'] = j.aperture(); st['temp'] = j.temp(); st['gains'] = j.gains()
+    return st
+
+# ---------------------------------------------------------------- meter
+class MeterError(RuntimeError): pass
+
+class Meter:
+    """one spotread session for many readings"""
+    def __init__(self, pos):
+        self.pos = pos
+        if SIM: return
+        for f, what in ((SPOTREAD, 'spotread'), (CCSS, 'NZ500 CCSS')):
+            if not os.path.exists(f): raise MeterError('%s not found: %s' % (what, f))
+        env = dict(os.environ, ARGYLL_NOT_INTERACTIVE='1')
+        args = [SPOTREAD, *POS_FLAGS[pos], '-c', '1', '-x', '-X', CCSS]
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        self.q = queue.Queue(); threading.Thread(target=self._pump, daemon=True).start()
+        self._wait(r'any other key to take a reading', 40)
+    def _pump(self):
+        while True:
+            b = self.p.stdout.read(1)
+            if not b: break
+            self.q.put(b.decode('latin1'))
+    def _wait(self, pat, timeout):
+        end = time.time() + timeout; buf = ''
+        while time.time() < end:
+            try: buf += self.q.get(timeout=.2)
+            except queue.Empty:
+                if self.p.poll() is not None: break
+                continue
+            if re.search(pat, buf, re.I | re.S): return buf
+            if re.search(r'saturat', buf, re.I):
+                raise MeterError('the meter is saturated (too much light). Move it further from the lens.')
+            if re.search(r'failed|error|no instrument|not found', buf, re.I) and re.search(r'\n', buf[-200:]):
+                time.sleep(.5)
+                while not self.q.empty(): buf += self.q.get()
+                raise MeterError('spotread: ' + buf.strip()[-400:] + '\n(Close AutoCal and HCFR if either is open: they hold the meter.)')
+        raise MeterError('spotread did not answer: ' + buf.strip()[-400:])
+    def read(self):
+        if SIM: return sim_read(self.pos)
+        self.p.stdin.write(b'\n'); self.p.stdin.flush()
+        o = self._wait(r'XYZ:\s*[-\d.]+\s+[-\d.]+\s+[-\d.]+[^\n]*\n', 90)
+        m = re.search(r'XYZ:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)', o)
+        self._wait(r'any other key to take a reading', 30)
+        return [float(x) for x in m.groups()]
+    def close(self):
+        if SIM: return
+        try: self.p.stdin.write(b'q\n'); self.p.stdin.flush(); self.p.wait(5)
+        except Exception: self.p.kill()
+
+# ---------------------------------------------------------------- session file
+def now(): return dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+def cur_name():
+    f = os.path.join(SESS_DIR, 'current.txt')
+    if not os.path.exists(f): sys.exit('No session yet. Start one with: aperture.py new NAME --ld100-since "YYYY-MM-DD HH:MM"')
+    return open(f).read().strip()
+def sess_path(name): return os.path.join(SESS_DIR, name, 'session.json')
+def load(name=None):
+    name = name or cur_name()
+    with open(sess_path(name), encoding='utf8') as f: return json.load(f)
+def save(S):
+    p = sess_path(S['name']); tmp = p + '.tmp'
+    with open(tmp, 'w', encoding='utf8') as f: json.dump(S, f, indent=1)
+    os.replace(tmp, p)
+def gstr(g): return ','.join(map(str, g))
+
+def warm(S):
+    m = (dt.datetime.now() - dt.datetime.strptime(S['ld100_since'], '%Y-%m-%d %H:%M')).total_seconds() / 60
+    if m < 0: return m, '  WARNING: the LD Power 100 start time is in the future; check --ld100-since.'
+    return m, ('' if m >= WARM_MIN else '  WARNING: only %d min at LD Power 100; readings count after %d.' % (m, WARM_MIN))
+
+def measure(S, m, ctx, names, M=None, settle=2.5):
+    """read the patterns in order; raw XYZ goes in the session, corrected values come back"""
+    out = {}
+    for n in names:
+        show(n); nap(settle + (1.0 if n == 'K' else 0))
+        raw = m.read()
+        S['readings'].append(dict(t=now(), pattern=n, xyz=raw, **ctx))
+        out.setdefault(n, []).append(M @ np.array(raw) if M is not None else np.array(raw))
+    show('K')
+    return out
+
+def remember_before(S, j, temp):
+    """gains are kept per color temperature: note them before this tool first changes them"""
+    if temp not in S['before']['gains']: S['before']['gains'][temp] = j.gains(); save(S)
+
+def check_laser(S, st):
+    lc = st.get('laser_current')
+    if S.get('laser_current') is None: S['laser_current'] = lc
+    elif lc != S['laser_current']:
+        print('  WARNING: the laser current reads %s, %s at the start of the session. Was LD Power changed?' % (lc, S['laser_current']))
+
+# ---------------------------------------------------------------- white calibration math
+def next_gains(P, W, g, p):
+    """P: primaries (columns); W: white read at gains g. Gains that bring white to D65, brightest channel at 0.
+    Only the primaries' colors matter here, not their brightness, so P can come from any aperture."""
+    c = np.linalg.solve(P, W)
+    t = np.linalg.solve(P, D65_XYZ)
+    if np.any(c <= 0) or np.any(t <= 0): raise ValueError('primaries do not add up to white; check the meter position')
+    k = (256 + np.array(g, float)) * (t / c) ** (1 / p)
+    return [int(x) for x in np.clip(np.round(256 * k / k.max() - 256), GAIN_MIN, GAIN_MAX)]
+
+def learn_p(S, P, W1, g1, W2, g2):
+    """light vs gain, from two whites at one aperture"""
+    c1, c2 = np.linalg.solve(P, W1), np.linalg.solve(P, W2)
+    for i in range(3):
+        a, b = 256 + g1[i], 256 + g2[i]
+        if abs(b - a) >= 4 and c1[i] > 0 and c2[i] > 0:
+            p = math.log(c2[i] / c1[i]) / math.log(b / a)
+            if .3 < p < 4: S['p_samples'].append(round(p, 4))
+def p_now(S): return float(np.median(S['p_samples'])) if len(S['p_samples']) >= 2 else P_START
+
+# ---------------------------------------------------------------- commands
+def cmd_check(a):
+    print('projector %s:%d' % (JVC_HOST, JVC_PORT), '(simulated)' if SIM else '')
+    j = Jvc()
+    try:
+        st = projector_state(j)
+        print('  on; signal %s; picture mode %s; color profile %s; gamma %s; Dynamic Control %s; laser current %s'
+              % (st['signal'], st['picture_mode'], st['color_profile'], st['gamma'], st['dynamic_control'], st['laser_current']))
+        print('  aperture %d; color temperature %s; gains %s' % (st['aperture'], TEMP_NAMES.get(st['temp'], st['temp']), gstr(st['gains'])))
+        if st['dynamic_control'] not in ('0', None): print('  WARNING: Dynamic Control is on. Turn it off before measuring.')
+        if st['signal'] == '0': print('  WARNING: no signal. Is the receiver on "PGen"?')
+    finally: j.close()
+    print('spotread:', SPOTREAD, '(found)' if os.path.exists(SPOTREAD) or SIM else '(MISSING)')
+    print('CCSS:    ', CCSS, '(found)' if os.path.exists(CCSS) or SIM else '(MISSING)')
+    show('K'); print('pattern generator %s: answered' % PGEN_HOST)
+    if a.meter:
+        show('W'); m = Meter(a.meter)
+        try: nap(2.5); v = m.read()
+        finally: m.close(); show('K')
+        x, y = xy(v); print('white (%s): Y %.2f  x %.4f  y %.4f' % (a.meter, v[1], x, y))
+
+def cmd_new(a):
+    try: dt.datetime.strptime(a.ld100_since, '%Y-%m-%d %H:%M')
+    except ValueError: sys.exit('--ld100-since must look like "2026-12-29 18:30"')
+    if os.path.exists(sess_path(a.name)): sys.exit('session %s exists already' % a.name)
+    j = Jvc()
+    try: st = projector_state(j)
+    finally: j.close()
+    os.makedirs(os.path.join(SESS_DIR, a.name), exist_ok=True)
+    S = dict(name=a.name, created=now(), ld100_since=a.ld100_since, sim=SIM, spotread=SPOTREAD, ccss=os.path.basename(CCSS),
+             window='10%% (%dx%d of 4096x2160)' % WINDOW, projector=JVC_HOST, start_state=st, laser_current=st['laser_current'],
+             before=dict(aperture=st['aperture'], temp=st['temp'], gains={st['temp']: st['gains']}),
+             readings=[], baseline={}, sweep={}, p_samples=[])
+    save(S); open(os.path.join(SESS_DIR, 'current.txt'), 'w').write(a.name)
+    print('session %s started. Saved to put back later: aperture %d, color temperature %s, its gains %s.'
+          % (a.name, st['aperture'], TEMP_NAMES.get(st['temp'], st['temp']), gstr(st['gains'])))
+    if st['dynamic_control'] not in ('0', None): print('WARNING: Dynamic Control is on. Turn it off before measuring.')
+    print('Next, meter on the screen: baseline --pos screen')
+
+def cmd_baseline(a):
+    S = load(); _sim['pos'] = a.pos
+    j = Jvc()
+    try:
+        st = projector_state(j); check_laser(S, st)
+        remember_before(S, j, j.temp())
+        j.set_temp(TEMPS['highbright']); remember_before(S, j, TEMPS['highbright'])
+        moved = j.aperture() != 0
+        j.set_aperture(0)
+        g = j.gains()
+    finally: j.close()
+    nap(APERTURE_WAIT if moved else 2)
+    m = Meter(a.pos)
+    try: r = measure(S, m, dict(step='baseline', pos=a.pos, ap=0, temp='09', gains=g), ['W', 'R', 'G', 'B'] * 2)   # twice, averaged
+    finally: m.close(); save(S)
+    W1, W2 = r['W']
+    mins, warn = warm(S)
+    S['baseline'][a.pos] = dict(t=now(), minutes_at_ld100=round(mins), gains=g, drift_pct=round(abs(W2[1] / W1[1] - 1) * 100, 2),
+                                **{n: np.mean(r[n], 0).tolist() for n in 'WRGB'})
+    save(S)
+    b = S['baseline'][a.pos]
+    print('baseline, %s, aperture 0, High Bright (%d min at LD Power 100)%s' % (a.pos, mins, warn))
+    for n in 'WRGB':
+        v = b[n]; x, y = xy(v); print('  %s  x %.4f  y %.4f  Y %.3f' % (n, x, y, v[1]))
+    print('  white moved %.2f%% between the first and last reading' % b['drift_pct'])
+    if b['drift_pct'] > 1: print('  NOTE: more than 1%: the light is still changing. Repeat this baseline before going on.')
+    print('Next: ' + ('move the meter into the beam, diffuser on, then: baseline --pos beam' if a.pos == 'screen' else 'fit'))
+
+def four_color(L, Sc):
+    """matrix that maps beam readings of R, G, B, W onto screen readings: white exact, primaries' colors exact"""
+    Lp, Sp = np.array(L[:3]).T, np.array(Sc[:3]).T
+    kl, ks = np.linalg.solve(Lp, L[3]), np.linalg.solve(Sp, Sc[3])
+    return (Sp * ks) @ np.linalg.inv(Lp * kl)
+
+def cmd_fit(a):
+    S = load(); B = S['baseline']
+    if not ('screen' in B and 'beam' in B): sys.exit('Both baselines are needed first (screen, then beam).')
+    gap = (dt.datetime.strptime(B['beam']['t'], '%Y-%m-%d %H:%M:%S') - dt.datetime.strptime(B['screen']['t'], '%Y-%m-%d %H:%M:%S')).total_seconds() / 60
+    L = [np.array(B['beam'][n]) for n in 'RGBW']; Sc = [np.array(B['screen'][n]) for n in 'RGBW']
+    M = four_color(L, Sc)
+    Y = Sc[3][1]; sc = Y / L[3][1]
+    rows = []
+    for i, n in enumerate(('red', 'green', 'blue', 'white')):
+        rows.append(dict(color=n, screen_xy=[round(c, 4) for c in xy(Sc[i])], beam_xy=[round(c, 4) for c in xy(L[i])],
+                         diffuser_shift_dE=round(dE_scaled(L[i] * sc, Sc[i], Y), 2), after_correction_dE=round(dE_scaled(M @ L[i], Sc[i], Y), 2)))
+    C = dict(made=now(), session=S['name'], ccss=S['ccss'], meter_flags_beam=POS_FLAGS['beam'], meter_flags_screen=POS_FLAGS['screen'],
+             note='Multiply XYZ read with the NZ500 CCSS through the diffuser (spotread -a) by this matrix to get XYZ as read off the screen. '
+                  'Colors hold anywhere in the beam and at any aperture; brightness only with the meter where it was for the beam baseline.',
+             matrix=M.round(6).tolist(), minutes_between_baselines=round(gap, 1), check=rows)
+    for f in (os.path.join(SESS_DIR, S['name'], 'diffuser_correction.json'), os.path.join(SESS_DIR, 'diffuser_correction.json')):
+        json.dump(C, open(f, 'w', encoding='utf8'), indent=1)
+    S['fit'] = C; save(S)
+    print('Diffuser correction made. How far the diffuser moves each color (dE ITP, brightness matched):')
+    for r in rows: print('  %-5s screen x %.4f y %.4f | beam x %.4f y %.4f | shift %.2f -> %.2f after correction'
+                         % (r['color'], *r['screen_xy'], *r['beam_xy'], r['diffuser_shift_dE'], r['after_correction_dE']))
+    print('Baselines taken %.0f min apart.%s' % (gap, '  NOTE: over 15 min; the light may have changed in between.' if gap > 15 else ''))
+    print('Saved: %s\nNext, meter left where it is: sweep' % os.path.join(SESS_DIR, 'diffuser_correction.json'))
+
+def load_matrix(S):
+    if S.get('fit'): return np.array(S['fit']['matrix']), 'this session'
+    f = os.path.join(SESS_DIR, 'diffuser_correction.json')
+    if not os.path.exists(f): sys.exit('No diffuser correction yet: run both baselines, then fit.')
+    C = json.load(open(f, encoding='utf8'))
+    return np.array(C['matrix']), 'session %s (%s)' % (C['session'], C['made'])
+
+def cmd_sweep(a):
+    S = load(); M, src = load_matrix(S); _sim['pos'] = 'beam'
+    temp = TEMPS[a.temp]
+    aps = [int(x) for x in a.apertures.split(',')] if a.apertures else APERTURES
+    if any(ap not in APERTURES for ap in aps): sys.exit('apertures run from 0 to -15')
+    todo = [ap for ap in aps if a.redo or str(ap) not in S['sweep']]
+    if not todo: sys.exit('Every aperture asked for is done already (use --redo to measure again).')
+    print('sweep at %s, diffuser correction from %s, %d apertures: %s' % (TEMP_NAMES[temp], src, len(todo), gstr(todo)))
+    j = Jvc(); m = None
+    try:
+        st = projector_state(j); check_laser(S, st)
+        remember_before(S, j, j.temp())
+        j.set_temp(temp); remember_before(S, j, temp)
+        g = j.gains()                          # prove gains can be changed here, before any measuring: one step and back
+        j.set_gains([x + 1 if x < 0 else x - 1 for x in g]); j.set_gains(g)
+        m = Meter('beam')
+        P = None
+        for ap in todo:
+            moved = j.aperture() != ap
+            j.set_aperture(ap); nap(APERTURE_WAIT if moved else 2)
+            rounds = []; g = j.gains(); status = None
+            ctx = lambda: dict(step='sweep', pos='beam', ap=ap, temp=temp, gains=list(g))
+            if P is None or 'primaries' not in S:
+                r = measure(S, m, ctx(), ['W', 'R', 'G', 'B'], M)
+                S['primaries'] = dict(ap=ap, temp=temp, gains=list(g), **{n: r[n][0].tolist() for n in 'RGB'})
+                W = r['W'][0]
+            else:
+                W = measure(S, m, ctx(), ['W'], M)['W'][0]
+            P = np.array([S['primaries'][n] for n in 'RGB']).T
+            while True:
+                e = white_dE(W); rounds.append(dict(gains=list(g), W=W.tolist(), dE=round(e, 3)))
+                x, y = xy(W)
+                print('  aperture %3d  gains %-12s white x %.4f y %.4f  Y %8.2f  error %.2f' % (ap, gstr(g), x, y, W[1], e))
+                if e < DE_OK: status = 'calibrated'; break
+                nxt = next_gains(P, W, g, p_now(S))
+                if nxt == g: status = 'best the gain steps allow'; break
+                if len(rounds) >= MAX_ROUNDS: status = 'not calibrated after %d rounds' % MAX_ROUNDS; break
+                j.set_gains(nxt); W_old, g_old = W, g; g = nxt
+                W = measure(S, m, ctx(), ['W'], M)['W'][0]
+                learn_p(S, P, W_old, g_old, W, g)
+            r = measure(S, m, ctx(), ['K', 'K', 'W'], M)
+            K = np.mean(r['K'], 0); W2 = r['W'][0]; Wm = (W + W2) / 2
+            con = Wm[1] / K[1] if K[1] > 0 else None
+            mins, warn = warm(S)
+            S['sweep'][str(ap)] = dict(t=now(), ap=ap, temp=temp, gains=list(g), status=status, rounds=rounds, minutes_at_ld100=round(mins),
+                                       W=Wm.tolist(), K=K.tolist(), Ks=[v.tolist() for v in r['K']], contrast=round(con) if con else None,
+                                       white_dE=round(white_dE(Wm), 3), dE_start=rounds[0]['dE'], drift_pct=round(abs(W2[1] / W[1] - 1) * 100, 2))
+            save(S)
+            print('  aperture %3d  DONE (%s): gains %s, contrast %s:1, white moved %.1f%% during contrast%s'
+                  % (ap, status, gstr(g), '{:,}'.format(round(con)) if con else 'n/a', S['sweep'][str(ap)]['drift_pct'], warn))
+            if not con: print('  NOTE: black read 0 or less: below what the meter can read here.')
+    finally:
+        if m: m.close()
+        show('K'); save(S)
+        if not a.keep:
+            try: restore(S, j)
+            except JvcError as e: print('RESTORE FAILED: %s\nRun restore again.' % e)
+        j.close()
+    print('Next: report')
+
+def restore(S, j):
+    b = S['before']
+    for temp, g in b['gains'].items():
+        if temp == '09': continue                 # High Bright gains are not changed by this tool
+        j.set_temp(temp); j.set_gains(g)
+    j.set_temp(b['temp']); j.set_aperture(b['aperture'])
+    print('Settings put back: aperture %d, color temperature %s, gains %s'
+          % (b['aperture'], TEMP_NAMES.get(b['temp'], b['temp']), '; '.join('%s %s' % (TEMP_NAMES.get(t, t), gstr(g)) for t, g in b['gains'].items() if t != '09')))
+
+def cmd_restore(a):
+    S = load(); j = Jvc()
+    try: restore(S, j)
+    finally: j.close()
+
+# ---------------------------------------------------------------- report
+BG, INK, SUB, DIM, GR = '#0e1116', '#f4f6f9', '#a3acb9', '#7f8a99', '#242a33'
+BLUE, ORANGE, RED, GREEN, BLUE2 = '#3987e5', '#f0a03c', '#eb6263', '#0aac23', '#338ced'
+def _t(x, y, s, sz=17, c=SUB, an='middle', w=400): return f'<text x="{x:.1f}" y="{y:.1f}" font-size="{sz}" fill="{c}" text-anchor="{an}" font-weight="{w}">{s}</text>'
+def chart(w, h, xs, series, lo, hi, step, fmt='{:,.0f}', labels=None):
+    L, R, T, Bm = 78, 24, 16, 44
+    X = lambda i: L + 20 + i * (w - L - R - 20) / max(1, len(xs) - 1); Y = lambda v: T + (hi - v) / (hi - lo) * (h - T - Bm); o = []
+    for v in np.arange(lo, hi + 1e-9, step):
+        o.append(f'<path d="M{L} {Y(v):.1f}H{w}" stroke="{GR if v > lo + 1e-9 else "#3a424e"}"/>' + _t(L - 10, Y(v) + 6, fmt.format(v), 15, DIM, 'end'))
+    for vals, c in series:
+        p = [(X(i), Y(v)) for i, v in enumerate(vals) if v is not None]
+        if not p: continue
+        o.append('<path d="M' + 'L'.join('%.1f %.1f' % q for q in p) + f'" fill="none" stroke="{c}" stroke-width="3" stroke-linejoin="round"/>')
+        o += [f'<circle cx="{a:.1f}" cy="{b:.1f}" r="4.5" fill="{c}" stroke="{BG}" stroke-width="2"/>' for a, b in p]
+    for lab in labels or []:
+        i, v, c = lab[:3]; dy = lab[3] if len(lab) > 3 else -12
+        if v is not None: o.append(_t(X(i), Y(v) + dy, fmt.format(v), 14, c, w=600))
+    for i, x in enumerate(xs): o.append(_t(X(i), h - 14, x, 15))
+    return f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">{"".join(o)}</svg>'
+def nice(hi):
+    e = 10 ** math.floor(math.log10(hi)); s = next(m * e for m in (1, 2, 2.5, 5, 10) if hi / (m * e) <= 6)
+    return s * math.ceil(hi / s), s
+
+def cmd_report(a):
+    S = load(); F = S['sweep']; d = os.path.join(SESS_DIR, S['name'])
+    aps = [ap for ap in APERTURES if str(ap) in F]
+    if not aps: sys.exit('Nothing swept yet.')
+    W0 = F['0']['W'][1] if '0' in F else None
+    rows = []
+    for ap in aps:
+        f = F[str(ap)]
+        rows.append(dict(aperture=ap, contrast=f['contrast'], white_Y=round(f['W'][1], 3), black_Y=round(f['K'][1], 6),
+                         light_pct_of_ap0=round(100 * f['W'][1] / W0, 1) if W0 else None, gain_red=f['gains'][0], gain_green=f['gains'][1],
+                         gain_blue=f['gains'][2], white_dE_start=f['dE_start'], white_dE_end=f['white_dE'], rounds=len(f['rounds']),
+                         status=f['status'], minutes_at_ld100=f['minutes_at_ld100']))
+    with open(os.path.join(d, 'results.csv'), 'w', encoding='utf8') as fo:
+        fo.write(','.join(rows[0]) + '\n')
+        for r in rows: fo.write(','.join('' if v is None else str(v) for v in r.values()) + '\n')
+    xs = [str(ap) for ap in aps]
+    cs = [r['contrast'] for r in rows]
+    top, st = nice(max([v for v in cs if v] or [1]) * 1.12)
+    con = chart(1480, 360, xs, [(cs, BLUE)], 0, top, st, labels=[(i, v, INK) for i, v in enumerate(cs)])
+    lp = [r['light_pct_of_ap0'] for r in rows]
+    light = chart(720, 300, xs, [(lp, BLUE)], 0, 100, 20, '{:.0f}%', labels=[(i, v, INK) for i, v in enumerate(lp) if i % 3 == 0 and i])
+    gr = [[r['gain_' + c] for r in rows] for c in ('red', 'green', 'blue')]
+    lo = min([v for s in gr for v in s if v is not None] or [-10]); lo, gs = -nice(max(10, -lo) * 1.1)[0], nice(max(10, -lo) * 1.1)[1]
+    gains = chart(720, 300, xs, [(gr[0], RED), (gr[1], GREEN), (gr[2], BLUE2)], lo, 0, gs, '{:.0f}')
+    eb = [r['white_dE_start'] for r in rows]; ea = [r['white_dE_end'] for r in rows]
+    etop, es = nice(max([v for v in eb + ea if v] or [1]) * 1.15)
+    err = chart(720, 300, xs, [(eb, DIM), (ea, BLUE)], 0, etop, es, '{:.1f}', labels=[(i, v, SUB) for i, v in enumerate(eb)])
+    fit = '<p>Not made yet.</p>'
+    if S.get('fit'):
+        C = S['fit']
+        fit = ('<table><tr><th>Color</th><th>Screen x, y</th><th>Diffuser x, y</th><th>Shift</th></tr>' +
+               ''.join('<tr><td>%s</td><td>%.4f, %.4f</td><td>%.4f, %.4f</td><td>%.2f</td></tr>' % (r['color'].capitalize(), *r['screen_xy'], *r['beam_xy'], r['diffuser_shift_dE']) for r in C['check']) +
+               '</table><p class="f">Aperture 0, High Bright, NZ500 CCSS on both. Shift is dE ITP with brightness matched; the correction takes it to zero. Baselines %.0f min apart.</p>' % C['minutes_between_baselines'])
+    else: fit = '<p class="f">Correction from %s.</p>' % load_matrix(S)[1]
+    leg = lambda items: '<div class="leg">' + ''.join(f'<span><b class="k" style="background:{c}"></b>{n}</span>' for c, n in items) + '</div>'
+    css = f'''*{{box-sizing:border-box}}body{{margin:0;background:{BG};color:{INK};font-family:"Segoe UI",sans-serif;padding:48px 60px;width:1600px}}h1{{font-size:44px;margin:0 0 8px;font-weight:700}}p{{margin:0;color:{SUB};font-size:20px;line-height:1.45}}h2{{font-size:25px;margin:34px 0 4px;font-weight:600}}.leg{{display:flex;gap:30px;margin:10px 0 8px;font-size:18px;color:{INK}}}.leg span{{display:flex;align-items:center;gap:10px}}b.k{{width:26px;height:6px;border-radius:3px;display:inline-block}}.r{{display:flex;justify-content:space-between}}svg{{display:block;font-family:"Segoe UI",sans-serif}}table{{border-collapse:collapse;font-size:17px;margin-top:8px;font-variant-numeric:tabular-nums}}td,th{{padding:8px 14px;text-align:right;color:{SUB};font-weight:400;border-bottom:1px solid {GR}}}td:first-child,th:first-child{{text-align:left;color:{INK}}}.f{{font-size:16px;margin-top:10px}}'''
+    mins = [r['minutes_at_ld100'] for r in rows]
+    when = (' Measured %d to %d minutes after LD Power was last changed.' % (min(mins), max(mins))) if min(mins) != max(mins) else ' Measured %d minutes after LD Power was last changed.' % mins[0]
+    temp = TEMP_NAMES.get(F[str(aps[0])]['temp'], '')
+    html = f'''<meta charset="utf-8"><style>{css}</style><h1>NZ500 at every lens aperture</h1>
+<p>LD Power 100, {temp}, white calibrated to D65 with Gain red, green and blue at each aperture. 10% window, i1 Display Pro in the beam with its diffuser, NZ500 CCSS plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
+<h2>Contrast, full white window against full black</h2>{con}
+<div class="r"><div><h2>Light, % of aperture 0</h2>{light}</div>
+<div><h2>Gains that give D65</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>
+<div class="r"><div><h2>White error, dE ITP</h2>{leg([(DIM, 'On arriving at the aperture'), (BLUE, 'After calibration')])}{err}</div>
+<div style="width:720px"><h2>Diffuser correction</h2>{fit}</div></div>'''
+    hp = os.path.join(d, 'report.html'); open(hp, 'w', encoding='utf8').write(html)
+    png = os.path.join(d, 'report.png')
+    if os.path.exists(EDGE):
+        if os.path.exists(png): os.remove(png)
+        prof = os.path.join(d, '.edge-profile')
+        try:
+            subprocess.run([EDGE, '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--force-device-scale-factor=1.25',
+                            '--user-data-dir=' + prof, '--window-size=1600,1500', '--screenshot=' + png, 'file:///' + hp.replace('\\', '/')],
+                           timeout=40, capture_output=True)
+        except subprocess.TimeoutExpired: pass
+        for _ in range(40):                   # Edge hands off and writes the file a moment later
+            if os.path.exists(png) and os.path.getsize(png) > 0: break
+            time.sleep(.5)
+        time.sleep(1.5); shutil.rmtree(prof, ignore_errors=True)
+    print('Saved: %s\n       %s%s' % (os.path.join(d, 'results.csv'), hp, ('\n       ' + png) if os.path.exists(png) else '  (no PNG: Edge did not make one)'))
+    print('aperture | contrast | light % | gains R,G,B | white dE start -> end | rounds | status')
+    for r in rows:
+        print('%8d | %8s | %7s | %-11s | %5.2f -> %4.2f | %6d | %s' % (r['aperture'], '{:,}'.format(r['contrast']) if r['contrast'] else '-', r['light_pct_of_ap0'] or '-',
+              gstr([r['gain_red'], r['gain_green'], r['gain_blue']]), r['white_dE_start'], r['white_dE_end'], r['rounds'], r['status']))
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('check'); p.add_argument('--meter', choices=POS_FLAGS)
+    p = sub.add_parser('new'); p.add_argument('name'); p.add_argument('--ld100-since', required=True)
+    p = sub.add_parser('baseline'); p.add_argument('--pos', choices=POS_FLAGS, required=True)
+    p = sub.add_parser('sweep'); p.add_argument('--temp', choices=('6500k', 'custom1'), default='6500k')
+    p.add_argument('--apertures'); p.add_argument('--redo', action='store_true')
+    p.add_argument('--keep', action='store_true', help='leave the last aperture and gains set instead of putting the settings back')
+    for n in ('fit', 'report', 'restore'): sub.add_parser(n)
+    argv = sys.argv[1:]                       # "--apertures -8,-9" would read as an option: glue it on
+    for i in range(len(argv) - 1):
+        if argv[i] == '--apertures': argv[i:i + 2] = ['--apertures=' + argv[i + 1], '']
+    a = ap.parse_args([x for x in argv if x != ''])
+    try: globals()['cmd_' + a.cmd](a)
+    except JvcError as e: sys.exit('PROJECTOR: %s' % e)
+    except MeterError as e: sys.exit('METER: %s' % e)
+    except PgenError as e: sys.exit('PATTERN GENERATOR %s did not answer: %s (is the receiver on "PGen"?)' % (PGEN_HOST, e))
+
+if __name__ == '__main__':
+    main()
