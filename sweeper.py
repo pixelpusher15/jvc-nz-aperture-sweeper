@@ -171,7 +171,7 @@ class Jvc:
         if not ask and self._try(pw, style if pw else None): self.last = time.time(); return
         if from_env: raise JvcError('the projector refused the password in SWEEP_PASSWORD.')
         if not interactive():
-            raise JvcError('the projector needs its network password%s. Run this in a terminal (PowerShell) to enter it: python "%s" password'
+            raise JvcError('NEEDS PASSWORD: the projector needs its network password%s. Enter it in the app (or run: python "%s" password)'
                            % (' and the saved one was refused' if pw else '', os.path.abspath(__file__)))
         print('The projector at %s needs its network password%s.' % (JVC_HOST, ' (the saved one was refused)' if pw else ''))
         for _ in range(3):
@@ -375,7 +375,11 @@ def load(name=None):
 def save(S):
     p = sess_path(S['name']); tmp = p + '.tmp'
     with open(tmp, 'w', encoding='utf8') as f: json.dump(S, f, indent=1)
-    os.replace(tmp, p)
+    for i in range(50):                       # Windows refuses while the app is reading the file: try again
+        try: os.replace(tmp, p); return
+        except PermissionError:
+            if i == 49: raise
+            time.sleep(.1)
 def gstr(g): return ','.join(map(str, g))
 
 def warm(S):
@@ -601,6 +605,16 @@ def restore(S, j):
     j.set_temp(b['temp']); j.set_aperture(b['aperture'])
     print('Settings put back: aperture %d, color temperature %s, gains %s'
           % (b['aperture'], TEMP_NAMES.get(b['temp'], b['temp']), '; '.join('%s %s' % (TEMP_NAMES.get(t, t), gstr(g)) for t, g in b['gains'].items() if t != '09')))
+
+def try_password(pw):
+    """for the app: log in with this password; if the projector takes it, save it. 'saved', 'not saved' or None"""
+    if SIM: return 'saved'
+    j = Jvc.__new__(Jvc); j.s = None; j.last = 0
+    style = CFG['password_style'] if CFG['password_style'] in ('hash', 'plain') else 'hash'
+    try:
+        if not j._try(pw, style): return None
+    finally: j.close()
+    return 'saved' if save_password(pw) else 'not saved'
 
 def cmd_password(a):
     if a.forget:

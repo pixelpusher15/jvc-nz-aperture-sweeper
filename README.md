@@ -14,10 +14,27 @@ real hardware is still to come. The other NZ models use the same public network 
 has tried it on one yet. `check` shows what
 your projector reports; please open an issue with the result if it is not an NZ500.
 
+## The app
+
+Double-click `app.pyw` (or a shortcut to it). The window has your settings at the top, the seven steps
+below them with a button each, and a table that fills in as each aperture is done.
+
+- **Settings:** the projector's and PGenerator's addresses and your CCSS file. Saved to `config.json`.
+- **Password:** if the projector has a network password, the app asks for it in a small box the first
+  time it needs it (or press *Projector password…*). Once the projector accepts it, it is kept in your
+  system's password store and you are not asked again.
+- **Steps:** each button lights up when the step before it is done, and gets a tick when it is finished.
+  The app tells you where to put the meter before each baseline, and warns if the projector hasn't had
+  its hour at LD Power 100.
+- **Stop** ends a step at once and puts the projector settings back. Closing the window does the same.
+
+The app runs `sweeper.py` for each step, so everything below also works from a command line.
+
 ## Setting up
 
 1. Install Python 3, then numpy and keyring (`pip install -r requirements.txt`).
-2. Copy `config.example.json` to `config.json` and fill it in. git leaves `config.json` out.
+2. Fill in the settings in the app, or copy `config.example.json` to `config.json` and fill it in. git
+   leaves `config.json` out.
 
 | Setting | What it is |
 |---|---|
