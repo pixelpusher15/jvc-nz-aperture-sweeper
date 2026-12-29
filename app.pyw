@@ -148,6 +148,7 @@ class App(tk.Tk):
         self.load_settings(); self.refresh()
         self.after(100, self.pump); self.after(1000, self.tick)
         if not read_config().get('projector') and not sweeper.SIM: self.after(400, self.open_settings)
+        else: self.after(500, lambda: self.check(quiet=True))
         self.protocol('WM_DELETE_WINDOW', self.on_close)
 
     # ------------------------------------------------------------ layout
@@ -158,10 +159,12 @@ class App(tk.Tk):
         t = ttk.Frame(head); t.pack(side='left')
         ttk.Label(t, text='JVC NZ Aperture Sweeper', font=(F, 20, 'bold')).pack(anchor='w')
         self.l_sub = ttk.Label(t, style='Hint.TLabel', font=(F, 10)); self.l_sub.pack(anchor='w')
-        self.pill = tk.Label(head, font=(F, 10, 'bold'), padx=14, pady=5, bd=0); self.pill.pack(side='right', anchor='center')
+        self.pill = tk.Label(head, font=(F, 10, 'bold'), padx=14, pady=5, bd=0, cursor='hand2'); self.pill.pack(side='right', anchor='center')
+        self.pill.bind('<Button-1>', lambda e: self.check())
         self.b_restore = ttk.Button(head, text='Put settings back', command=self.do_restore); self.b_restore.pack(side='right', padx=(0, 12))
         self.b_stop = ttk.Button(head, text='■  Stop', style='Stop.TButton', command=self.stop); self.b_stop.pack(side='right', padx=(0, 8))
         ttk.Button(head, text='⚙  Settings', command=self.open_settings).pack(side='right', padx=(0, 8))
+        self.b_open = ttk.Button(head, text='Open report', command=self.open_report); self.b_open.pack(side='right', padx=(0, 8))
 
         body = ttk.Frame(root); body.pack(fill='both', expand=True)
         left = ttk.Frame(body, width=440); left.pack(side='left', fill='y'); left.pack_propagate(False)
@@ -169,32 +172,29 @@ class App(tk.Tk):
 
         self.v_proj, self.v_pgen, self.v_ccss = tk.StringVar(), tk.StringVar(), tk.StringVar(); self.l_pw = None
         st = card(left, fill='both', expand=True)
-        ttk.Label(st, text='STEPS', style='Card.Section.TLabel').pack(anchor='w', pady=(0, 8))
+        ttk.Label(st, text='LD POWER 100 SINCE', style='Card.Section.TLabel').pack(anchor='w')
+        r = ttk.Frame(st, style='Card.TFrame'); r.pack(fill='x', pady=(6, 0))
+        self.v_since = tk.StringVar()
+        ttk.Entry(r, textvariable=self.v_since, width=17, font=(F, 11)).pack(side='left')
+        ttk.Button(r, text='Now', command=lambda: (self.v_since.set(dt.datetime.now().strftime('%Y-%m-%d %H:%M')), self.update_pill())).pack(side='left', padx=8)
+        self.l_warm = ttk.Label(st, style='Card.Dim.TLabel', text='When LD Power was set to 100. Readings count after an hour.'); self.l_warm.pack(anchor='w', pady=(4, 0))
+        self.v_since.trace_add('write', lambda *_: self.update_pill())
+        tk.Frame(st, bg=LINE, height=1).pack(fill='x', pady=16)
         self.steps = {}
         def step(n, title, hint=None):
             self.steps[n] = Step(st, n, title, hint); return self.steps[n].row
-        r = step(1, 'Check the projector', 'Projector on, receiver on PGen, AutoCal and HCFR closed, Home Assistant\'s JVC integration off.')
-        self.b_check = ttk.Button(r, text='Check', command=self.do_check); self.b_check.pack(side='left')
-        self.l_check = ttk.Label(r, style='Card.Hint.TLabel', wraplength=230); self.l_check.pack(side='left', padx=10)
-        r = step(2, 'Start a session', 'When was LD Power set to 100? Readings count after an hour.')
-        self.v_since = tk.StringVar()
-        ttk.Entry(r, textvariable=self.v_since, width=16).pack(side='left')
-        ttk.Button(r, text='Now', command=lambda: self.v_since.set(dt.datetime.now().strftime('%Y-%m-%d %H:%M'))).pack(side='left', padx=6)
-        self.b_new = ttk.Button(r, text='Start', command=self.do_new); self.b_new.pack(side='left')
-        r = step(3, 'Screen baseline', 'Meter on its stand facing the screen.')
-        self.b_screen = ttk.Button(r, text='Measure', command=lambda: self.do_baseline('screen')); self.b_screen.pack(side='left')
-        r = step(4, 'Beam baseline', 'Meter in the beam facing the lens, diffuser on. Leave it there to the end.')
-        self.b_beam = ttk.Button(r, text='Measure', command=lambda: self.do_baseline('beam')); self.b_beam.pack(side='left')
-        r = step(5, 'Diffuser correction')
-        self.b_fit = ttk.Button(r, text='Make it', command=self.do_fit); self.b_fit.pack(side='left')
-        r = step(6, 'Sweep every aperture', 'White calibrated and contrast measured at each one, about 45 seconds apiece.')
+        r = step(1, 'Meter on the screen', 'On its stand facing the screen, aimed at the middle of the window.')
+        self.b_screen = ttk.Button(r, text='Measure', command=self.do_screen); self.b_screen.pack(side='left')
+        r = step(2, 'Meter in the beam', 'Facing the lens with the diffuser on. The diffuser correction is made from these two readings. Leave the meter there.')
+        self.b_beam = ttk.Button(r, text='Measure', command=self.do_beam); self.b_beam.pack(side='left')
+        r = step(3, 'Sweep every aperture', 'White calibrated and contrast measured at each one, about 45 seconds apiece. The report is made at the end.')
         self.v_temp = tk.StringVar(value='6500K')
         ttk.Combobox(r, textvariable=self.v_temp, values=list(TEMPS), width=8, state='readonly').pack(side='left')
         self.b_sweep = ttk.Button(r, text='Run sweep', command=self.do_sweep); self.b_sweep.pack(side='left', padx=8)
-        self.pb = ttk.Progressbar(self.steps[6].row.master, maximum=len(APS)); self.pb.pack(fill='x', pady=(8, 0))
-        r = step(7, 'Report')
-        self.b_report = ttk.Button(r, text='Make report', command=self.do_report); self.b_report.pack(side='left')
-        self.b_open = ttk.Button(r, text='Open', command=self.open_report); self.b_open.pack(side='left', padx=8)
+        self.pb = ttk.Progressbar(self.steps[3].row.master, maximum=len(APS)); self.pb.pack(fill='x', pady=(10, 0))
+        self.l_corr = ttk.Label(self.steps[3].row.master, style='Card.Dim.TLabel', wraplength=340, justify='left'); self.l_corr.pack(anchor='w', pady=(6, 0))
+        ttk.Label(st, text='Projector checked when the app opens and before each measurement. Settings are put back after each one.',
+                  style='Card.Dim.TLabel', wraplength=380, justify='left').pack(side='bottom', anchor='w')
 
         tiles = ttk.Frame(right); tiles.pack(fill='x')
         self.tiles = {}
@@ -332,8 +332,17 @@ class App(tk.Tk):
         self.place_over(d); dark_title(d); d.grab_set()
 
     # ------------------------------------------------------------ running steps
-    def run(self, args, done=None, retry=None, step=None):
-        if self.busy: return
+    def chain(self, cmds, done=None, step=None):
+        """run several commands one after the other, then done"""
+        if not cmds: return done() if done else None
+        self.run(cmds[0], done=lambda: self.chain(cmds[1:], done, step), step=step)
+
+    def run(self, args, done=None, retry=None, step=None, quiet=False):
+        if self.busy:
+            if getattr(self, 'quiet', False) and not quiet:     # a background check is running: go right after it
+                self.pending = lambda: self.run(args, done, retry, step, quiet)
+            return
+        self.quiet = quiet
         self.save_settings(quiet=True)
         self.busy = True; self.stopped = False; self.running = step; self.refresh()
         self.say('\n› ' + ' '.join(args), 'cmd')
@@ -345,7 +354,7 @@ class App(tk.Tk):
             for line in p.stdout: self.q.put(('line', line.rstrip()))
             p.wait(); self.q.put(('end', p.returncode))
         threading.Thread(target=reader, args=(self.proc,), daemon=True).start()
-        self.after_run = (done, retry or (lambda: self.run(args, done, step=step)))
+        self.after_run = (done, retry or (lambda: self.run(args, done, step=step, quiet=quiet)))
 
     def pump(self):
         try:
@@ -364,6 +373,9 @@ class App(tk.Tk):
 
     def finished(self, code):
         self.busy = False; self.proc = None; self.running = None
+        pending, self.pending = getattr(self, 'pending', None), None
+        if pending and self.quiet:                              # the background check is over: start what was asked for
+            self.finished_quiet(code); return pending()
         done, retry = self.after_run or (None, None)
         self.refresh()
         if self.stopped: return
@@ -373,9 +385,19 @@ class App(tk.Tk):
         err = next((l for l in reversed(self.out) if l.split(':')[0] in ('PROJECTOR', 'METER', 'PATTERN GENERATOR')), None)
         if err and 'NEEDS PASSWORD' in err:
             self.ask_password(then=retry); return
+        if err and err.startswith('PROJECTOR'): self.proj = ('err', err.split(': ', 1)[-1])
+        self.refresh()
+        if self.quiet: return
         self.nb.select(1)
         what = err.split(':')[0].title() if err else 'Something went wrong'
         self.dialog(what, err.split(': ', 1)[-1] if err else (self.out[-1] if self.out else 'It stopped with an error.'), kind='error')
+
+    def finished_quiet(self, code):
+        if code == 0 and self.after_run and self.after_run[0]: self.after_run[0]()
+        else:
+            err = next((l for l in reversed(self.out) if l.startswith('PROJECTOR')), None)
+            if err and 'NEEDS PASSWORD' not in err: self.proj = ('err', err.split(': ', 1)[-1])
+        self.refresh()
 
     def stop(self):
         if not self.proc: return
@@ -396,34 +418,47 @@ class App(tk.Tk):
         self.destroy()
 
     # ------------------------------------------------------------ the steps
-    def do_check(self):
+    def check(self, quiet=False):
+        if self.busy: return
         def done():
             info = [l.strip() for l in self.out if l.startswith('  ')]
             warn = [l.split('WARNING: ', 1)[1] for l in info if 'WARNING' in l]
-            model = info[0].split(' (')[0] if info else ''
-            self.l_check.configure(text=('⚠ ' + ' '.join(warn)) if warn else '%s · ready' % model, foreground=AMBER if warn else GREEN)
-            self.checked = True; self.refresh()
-        self.run(['check'], done, step=1)
+            self.proj = ('warn', ' '.join(warn)) if warn else ('ok', info[0].split(' (')[0] if info else 'projector')
+            self.refresh()
+        self.run(['check'], done, quiet=quiet)
 
-    def do_new(self):
+    def since_ok(self):
         since = self.v_since.get().strip()
-        try: dt.datetime.strptime(since, '%Y-%m-%d %H:%M')
-        except ValueError: self.dialog('Start a session', 'Enter when LD Power was set to 100, like 2026-12-29 18:30, or press Now.'); return
-        self.run(['new', dt.datetime.now().strftime('%Y-%m-%d_%H%M%S'), '--ld100-since', since], step=2)
+        try: dt.datetime.strptime(since, '%Y-%m-%d %H:%M'); return since
+        except ValueError:
+            self.dialog('LD Power 100 since', 'Enter when LD Power was set to 100 at the top of the steps, like 2026-12-29 18:30, or press Now there.')
+            return None
 
-    def do_baseline(self, pos):
-        text = ('Put the meter on its stand facing the screen, aimed at the middle of the white window.' if pos == 'screen' else
-                'Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and not right at the lens.\n\nLeave it there until the sweep is finished.')
-        if not self.warm_ok() or not self.dialog('Place the meter', text, ('Cancel', 'Measure')): return
-        self.run(['baseline', '--pos', pos], step=3 if pos == 'screen' else 4)
+    def session_cmds(self, new_if):
+        """start a session when needed, and keep its LD Power time in step with the box"""
+        S = self.session(); since = self.v_since.get().strip()
+        if new_if(S): return [['new', dt.datetime.now().strftime('%Y-%m-%d_%H%M%S'), '--ld100-since', since]]
+        return [['since', since]] if S.get('ld100_since') != since else []
 
-    def do_fit(self): self.run(['fit'], step=5)
+    def place(self, text):
+        return self.warm_ok() and self.dialog('Place the meter', text, ('Cancel', 'Measure'))
+
+    def do_screen(self):
+        if not self.since_ok() or not self.place('Put the meter on its stand facing the screen, aimed at the middle of the white window.'): return
+        self.chain(self.session_cmds(lambda S: not S or S.get('sweep')) + [['baseline', '--pos', 'screen']], step=1)
+
+    def do_beam(self):
+        if not self.since_ok() or not self.place('Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and '
+                                                 'not right at the lens.\n\nLeave it there until the sweep is finished.'): return
+        self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam'], ['fit']], step=2)
 
     def do_sweep(self):
-        if not self.warm_ok(): return
-        self.run(['sweep', '--temp', TEMPS[self.v_temp.get()]], done=lambda: self.say('Sweep finished. Projector settings put back.', 'ok'), step=6)
-
-    def do_report(self): self.run(['report'], done=self.open_report, step=7)
+        if not self.since_ok() or not self.warm_ok(): return
+        def done():
+            if self.dialog('Sweep finished', 'Every aperture is calibrated and measured, and the projector settings are put back.', ('Close', 'Open report')):
+                self.open_report()
+        self.chain(self.session_cmds(lambda S: not S or len(S.get('sweep', {})) == len(APS)) +
+                   [['sweep', '--temp', TEMPS[self.v_temp.get()]], ['report']], done, step=3)
 
     def do_restore(self): self.run(['restore'])
 
@@ -447,7 +482,7 @@ class App(tk.Tk):
         except (KeyError, ValueError, TypeError): return None
 
     def warm_ok(self):
-        S = self.session(); m = self.warm_min(S) if S else None
+        m = self.warm_min({'ld100_since': self.v_since.get().strip()})
         if m is not None and m < sweeper.WARM_MIN:
             return self.dialog('Still warming up', 'LD Power has been at 100 for %d minutes. Readings count after %d.' % (m, sweeper.WARM_MIN),
                                ('Wait', 'Measure anyway'), 'warn')
@@ -457,29 +492,42 @@ class App(tk.Tk):
         self.update_pill(); self.after(30000, self.tick)
 
     def update_pill(self):
-        S = self.session(); m = self.warm_min(S) if S else None
+        m = self.warm_min({'ld100_since': self.v_since.get().strip()}); p = getattr(self, 'proj', None)
         if self.busy: text, fg, bg = '●  Measuring…', '#9cc5f5', ACCENT_D
-        elif m is None: text, fg, bg = '●  No session', SUB, BTN
+        elif p and p[0] == 'err': text, fg, bg = '●  Projector not answering · retry', RED, '#3a1d20'
+        elif m is None: text, fg, bg = '●  Enter the LD Power time', SUB, BTN
         elif m < sweeper.WARM_MIN: text, fg, bg = '●  Warming up · %d min to go' % (sweeper.WARM_MIN - m), AMBER, '#3a2c17'
         else: text, fg, bg = '●  Ready · LD 100 for %d min' % m, GREEN, '#173a20'
         self.pill.configure(text=text, fg=fg, bg=bg)
+        if m is not None and hasattr(self, 'l_warm'):
+            self.l_warm.configure(text=('%d min at LD Power 100: ready to measure' % m) if m >= sweeper.WARM_MIN else
+                                  ('%d min at LD Power 100: readings count in %d min' % (m, sweeper.WARM_MIN - m)), foreground=GREEN if m >= sweeper.WARM_MIN else AMBER)
 
     def refresh(self):
         S = self.session() or {}
         has = bool(S); B = S.get('baseline', {}); F = S.get('sweep', {})
         fitted = bool(S.get('fit')) or os.path.exists(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'))
         report = has and os.path.exists(os.path.join(sweeper.SESS_DIR, S['name'], 'report.png'))
-        self.l_sub.configure(text=('%s  ·  session %s' % (S.get('model', ''), S['name'])) if has else 'Diffuser correction, white calibration and contrast at every lens aperture')
+        p = getattr(self, 'proj', None)
+        sub = {'ok': ('%s · connected' % (p or ('', ''))[1], GREEN), 'warn': ('⚠ ' + (p or ('', ''))[1], AMBER), 'err': ((p or ('', ''))[1], RED)}.get((p or [None])[0])
+        self.l_sub.configure(text=sub[0] if sub else 'Diffuser correction, white calibration and contrast at every lens aperture', foreground=sub[1] if sub else SUB)
         if has and not self.v_since.get(): self.v_since.set(S.get('ld100_since', ''))
-        done = {1: getattr(self, 'checked', False) or has, 2: has, 3: 'screen' in B, 4: 'beam' in B, 5: bool(S.get('fit')), 6: len(F) == len(APS), 7: report}
-        able = {1: True, 2: True, 3: has, 4: has, 5: 'screen' in B and 'beam' in B, 6: has and fitted, 7: bool(F)}
-        btns = {1: [self.b_check], 2: [self.b_new], 3: [self.b_screen], 4: [self.b_beam], 5: [self.b_fit], 6: [self.b_sweep], 7: [self.b_report, self.b_open]}
-        nxt = next((n for n in range(1, 8) if able[n] and not done[n]), None)
+        shared = os.path.exists(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'))
+        done = {1: 'screen' in B, 2: 'beam' in B and bool(S.get('fit')), 3: len(F) == len(APS)}
+        able = {1: True, 2: 'screen' in B, 3: fitted}
+        btns = {1: self.b_screen, 2: self.b_beam, 3: self.b_sweep}
+        nxt = next((n for n in (1, 2, 3) if able[n] and not done[n]), None)
+        if nxt == 1 and shared and not has: nxt = 3
         for n, st in self.steps.items():
             st.set('run' if self.running == n else 'done' if done[n] else 'ready' if able[n] else 'locked')
-            for i, b in enumerate(btns[n]):
-                b.configure(state='normal' if able[n] and not self.busy and (n != 7 or i == 0 or F) else 'disabled',
-                            style='Accent.TButton' if n == nxt and i == 0 else 'TButton')
+            btns[n].configure(state='normal' if able[n] and not self.busy else 'disabled', style='Accent.TButton' if n == nxt else 'TButton')
+        if S.get('fit'): self.l_corr.configure(text='Uses the diffuser correction made in this session.')
+        elif shared:
+            try:
+                with open(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'), encoding='utf8') as f: made = json.load(f).get('made', '')[:16]
+            except (OSError, ValueError): made = ''
+            self.l_corr.configure(text='Uses the saved diffuser correction from %s. Steps 1 and 2 make a new one.' % made)
+        else: self.l_corr.configure(text='')
         self.b_open.configure(state='normal' if report and not self.busy else 'disabled')
         self.b_restore.configure(state='normal' if has and not self.busy else 'disabled')
         self.b_stop.configure(state='normal' if self.busy else 'disabled')
@@ -492,7 +540,7 @@ class App(tk.Tk):
         if S.get('fit'):
             m = max(S['fit']['check'], key=lambda r: r['diffuser_shift_dE'])
             tile('shift', '%.1f → 0' % m['diffuser_shift_dE'], 'largest, on %s (dE ITP)' % m['color'])
-        else: tile('shift', '—', 'after both baselines')
+        else: tile('shift', '—', 'after steps 1 and 2')
         # table
         self.tv.delete(*self.tv.get_children())
         w0 = (f0 or {}).get('W', [0, 0])[1]

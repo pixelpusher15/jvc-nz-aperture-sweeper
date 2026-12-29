@@ -625,6 +625,11 @@ def cmd_password(a):
     try: j._connect(ask=True)
     finally: j.close()
 
+def cmd_since(a):
+    try: dt.datetime.strptime(a.time, '%Y-%m-%d %H:%M')
+    except ValueError: sys.exit('the time must look like "2026-12-29 18:30"')
+    S = load(); S['ld100_since'] = a.time; save(S); print('LD Power 100 since %s' % a.time)
+
 def cmd_restore(a):
     S = load(); j = Jvc()
     try: restore(S, j)
@@ -729,6 +734,7 @@ def main():
     p.add_argument('--apertures'); p.add_argument('--redo', action='store_true')
     p.add_argument('--keep', action='store_true', help='leave the last aperture and gains set instead of putting the settings back')
     for n in ('fit', 'report', 'restore'): sub.add_parser(n)
+    p = sub.add_parser('since'); p.add_argument('time')
     p = sub.add_parser('password'); p.add_argument('--forget', action='store_true', help='remove the saved password')
     argv = sys.argv[1:]                       # "--apertures -8,-9" would read as an option: glue it on
     for i in range(len(argv) - 1):

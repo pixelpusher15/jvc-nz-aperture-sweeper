@@ -16,18 +16,24 @@ your projector reports; please open an issue with the result if it is not an NZ5
 
 ## The app
 
-Double-click `app.pyw` (or a shortcut to it). The window has the seven steps on the left, each with a
-button, and on the right the results as they come in: contrast at the open and closed aperture, a
+Double-click `app.pyw` (or a shortcut to it). Enter when LD Power was set to 100, then three steps:
+
+1. **Meter on the screen**: press Measure.
+2. **Meter in the beam**, diffuser on: press Measure. The diffuser correction is made from these two.
+3. **Sweep every aperture**: press Run sweep. The report is made at the end.
+
+The rest happens by itself: the projector is checked when the app opens and before each measurement,
+a session starts when needed, and the projector settings are put back after each step. Once a
+correction exists, a later run can go straight to step 3; steps 1 and 2 make a fresh one.
+
+The right side shows the results as they come in: contrast at the open and closed aperture, a
 contrast chart, and a table of every aperture's gains, white error, contrast and light.
 
 - **Settings** (top right): the projector's and PGenerator's addresses and your CCSS file. Saved to
   `config.json`. They open by themselves the first time.
 - **Password:** if the projector has a network password, the app asks for it in a small box the first
-  time it needs it (or use *Set password…* in Settings). Once the projector accepts it, it is kept in your
-  system's password store and you are not asked again.
-- **Steps:** each button lights up when the step before it is done, and gets a tick when it is finished.
-  The app tells you where to put the meter before each baseline, and warns if the projector hasn't had
-  its hour at LD Power 100.
+  time it needs it (or use *Set password…* in Settings). Once the projector accepts it, it is kept in
+  your system's password store and you are not asked again.
 - **Stop** ends a step at once and puts the projector settings back. Closing the window does the same.
 
 The app runs `sweeper.py` for each step, so everything below also works from a command line.
