@@ -93,10 +93,10 @@ def xy(v): v = np.asarray(v, float); s = v.sum(); return (v[0] / s, v[1] / s) if
 D65_XYZ = xyz_of_xy(*D65)
 TARGET = list(D65)                          # the white to calibrate to; sweep --white x,y changes it
 def target_xyz(): return xyz_of_xy(*TARGET)
+WHITES = {'D75': (0.2990, 0.3149), 'D70': (0.3053, 0.3216), 'D65': D65, 'D60': (0.3216, 0.3377), 'DCI': (0.3140, 0.3510)}   # CIE daylight, and DCI
 def target_name(t=None):
     t = t or TARGET
-    named = {(0.3127, 0.3290): 'D65', (0.3324, 0.3474): 'D55', (0.3217, 0.3378): 'D60', (0.2831, 0.2971): 'D93', (0.3140, 0.3510): 'DCI'}
-    for k, n in named.items():
+    for n, k in WHITES.items():
         if abs(k[0] - t[0]) < 5e-5 and abs(k[1] - t[1]) < 5e-5: return n
     return 'x %.4f, y %.4f' % tuple(t)
 def white_dE(v, t=None):
@@ -505,7 +505,7 @@ def put_back(j, keep):
     prog('restore')
     try: restore(j)
     except (JvcError, OSError) as e:
-        raise JvcError('the settings were NOT put back (%s). Use "Put projector back" (or `restore`) to try again.%s' % (e, ' What went wrong first: %s' % cause if cause else ''))
+        raise JvcError('the settings were NOT put back (%s). Use "Restore settings" (or `restore`) to try again.%s' % (e, ' What went wrong first: %s' % cause if cause else ''))
 
 def blank():
     try: show('K')

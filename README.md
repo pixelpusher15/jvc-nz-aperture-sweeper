@@ -26,7 +26,7 @@ While a step runs, the parts it does on its own are listed under it (connecting,
 reading, putting the projector back, the correction, the report), each ticked off as it finishes, with a
 progress bar for the readings and the apertures and an estimate of the time left.
 
-**Target white** is any x, y you type, with D65, D60, D55 and DCI one click away. **Change
+**Target white** is any x, y you type, with D75, D70, D65, D60 and DCI one click away. **Change
 gains in** is the one color temperature whose gains the app changes, Custom1 or Custom2. The choice is
 remembered.
 
@@ -44,7 +44,7 @@ contrast chart, and a table of every aperture's gains, white error, contrast and
   your system's password store and you are not asked again.
 - **Stop** ends a step at once and puts the projector back as it was found. Closing the window does the
   same. If that isn't possible (the projector lost its network, the computer crashed), the app offers to
-  do it the next time it opens, and *Put projector back* does it any time.
+  do it the next time it opens, and *Restore settings* does it any time.
 
 The app runs `sweeper.py` for each step, so everything below also works from a command line.
 

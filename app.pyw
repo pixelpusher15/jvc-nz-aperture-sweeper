@@ -17,7 +17,7 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PY = sys.executable.replace('pythonw.exe', 'python.exe')
 APS = sweeper.APERTURES
 MODES = {'Custom1': 'custom1', 'Custom2': 'custom2'}    # the one mode whose gains are changed, from High Bright
-WHITES = {'D65': (0.3127, 0.3290), 'D60': (0.3217, 0.3378), 'D55': (0.3324, 0.3474), 'DCI': (0.3140, 0.3510)}
+WHITES = sweeper.WHITES
 
 # the report's palette
 BG, CARD, FIELD, LINE, BTN, BTN_H, OFF = '#0e1116', '#161b22', '#0b0e13', '#262d37', '#232a34', '#2d3542', '#1a2028'
@@ -29,12 +29,12 @@ F = 'Segoe UI'
 # what each step does on its own, in order: (key the tool reports, what it is)
 SUBS = {
     1: [('connect', 'Connect to the projector'), ('setup', 'Aperture 0 and High Bright'),
-        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Put the projector back as it was found')],
+        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings')],
     2: [('connect', 'Connect to the projector'), ('setup', 'Aperture 0 and High Bright'),
-        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Put the projector back as it was found'),
+        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings'),
         ('fit', 'Make the diffuser correction')],
     3: [('connect', 'Connect to the projector'), ('gaintest', 'Set the gain mode to High Bright, gains at 0'),
-        ('aperture', 'Calibrate white and measure contrast'), ('restore', 'Put the projector back as it was found'),
+        ('aperture', 'Calibrate white and measure contrast'), ('restore', 'Restore the projector\'s settings'),
         ('report', 'Make the report')],
 }
 
@@ -105,6 +105,22 @@ def small_dot():
     return _IMG[key]
 
 
+def icon_img(name, color, size=14):
+    key = ('i', name, color, size)
+    if key not in _IMG:
+        k = 8; s = size * k; im = Image.new('RGBA', (s, s), (0, 0, 0, 0)); d = ImageDraw.Draw(im); c = s / 2; col = _rgb(color) + (255,)
+        if name == 'dot': d.ellipse((c - 3.5 * k, c - 3.5 * k, c + 3.5 * k, c + 3.5 * k), fill=col)
+        elif name == 'stop': d.rounded_rectangle((c - 4.5 * k, c - 4.5 * k, c + 4.5 * k, c + 4.5 * k), radius=1.5 * k, fill=col)
+        elif name == 'gear':
+            pts = []
+            for i in range(8):                    # eight teeth
+                for da, r in ((-15, 5.0), (-10, 6.8), (10, 6.8), (15, 5.0)):
+                    t = math.radians(i * 45 + da); pts.append((c + r * k * math.cos(t), c + r * k * math.sin(t)))
+            d.polygon(pts, fill=col); d.ellipse((c - 2.2 * k, c - 2.2 * k, c + 2.2 * k, c + 2.2 * k), fill=(0, 0, 0, 0))
+        _IMG[key] = ImageTk.PhotoImage(im.resize((size, size), Image.LANCZOS))
+    return _IMG[key]
+
+
 class RoundCard(tk.Canvas):
     """a rounded panel; put widgets in .inner (background CARD). grow=True fills the height it is given"""
     def __init__(self, parent, bg=BG, fill=CARD, radius=14, pad=16, grow=False, outline=LINE, width=None):
@@ -125,7 +141,8 @@ class RoundCard(tk.Canvas):
 class RoundButton(tk.Canvas):
     KINDS = {'primary': (ACCENT, ACCENT_H, 'white'), 'secondary': (BTN, BTN_H, INK), 'danger': (BTN, '#3a2226', RED),
              'chip': (BTN, BTN_H, SUB), 'chip-on': (ACCENT_D, ACCENT_D, INK)}
-    def __init__(self, parent, text='', command=None, kind='secondary', bg=CARD, height=34, padx=16, radius=9, font=(F, 10, 'bold'), width=None, colors=None):
+    def __init__(self, parent, text='', command=None, kind='secondary', bg=CARD, height=34, padx=16, radius=9, font=(F, 10, 'bold'), width=None, colors=None, icon=None):
+        self.icon = icon
         self.f = tkfont.Font(font=font); self.padx, self.radius, self.font = padx, radius, font
         self.text, self.command, self.kind, self.state, self.colors = text, command, kind, 'normal', colors
         self.hover = self.pressed = False; self.fixed_w = width
@@ -133,7 +150,7 @@ class RoundButton(tk.Canvas):
         self.bind('<Enter>', lambda e: self._set(hover=True)); self.bind('<Leave>', lambda e: self._set(hover=False, pressed=False))
         self.bind('<ButtonPress-1>', lambda e: self._set(pressed=True)); self.bind('<ButtonRelease-1>', self._release)
         self.draw()
-    def _width(self): return self.fixed_w or self.f.measure(self.text) + 2 * self.padx
+    def _width(self): return self.fixed_w or self.f.measure(self.text) + 2 * self.padx + (20 if self.icon else 0)
     def _set(self, **k):
         for a, v in k.items(): setattr(self, a, v)
         self.draw()
@@ -147,7 +164,10 @@ class RoundButton(tk.Canvas):
         elif self.pressed: fill = ACCENT_D if self.kind == 'primary' else LINE
         elif self.hover: fill = hov
         self.create_image(0, 0, image=rimg(w, h, self.radius, fill), anchor='nw')
-        self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=self.font)
+        # capitals centered: Tk centers the whole line, tails included, which sits a pixel low
+        x = (w - self.f.measure(self.text) - (20 if self.icon else 0)) / 2
+        if self.icon: self.create_image(round(x), h // 2 - 7, image=icon_img(self.icon, fg), anchor='nw'); x += 20
+        self.create_text(x, h / 2 - 1, text=self.text, fill=fg, font=self.font, anchor='w')
         super().configure(cursor='hand2' if self.state != 'disabled' and self.command else '')
     def configure(self, cnf=None, **kw):
         st = kw.pop('state', None); style = kw.pop('style', None); kind = kw.pop('kind', None); text = kw.pop('text', None)
@@ -334,11 +354,11 @@ class App(tk.Tk):
         t = tk.Frame(head, bg=BG); t.pack(side='left')
         lab(t, 'JVC NZ Aperture Sweeper', 'TLabel', font=(F, 20, 'bold')).pack(anchor='w')
         self.l_sub = lab(t, '', 'Hint.TLabel', font=(F, 10)); self.l_sub.pack(anchor='w')
-        self.pill = RoundButton(head, '', self.check, bg=BG, height=32, radius=16, font=(F, 10, 'bold'), padx=16)
+        self.pill = RoundButton(head, '', self.check, bg=BG, height=32, radius=16, font=(F, 10, 'bold'), padx=16, icon='dot')
         self.pill.pack(side='right')
-        self.b_restore = RoundButton(head, 'Put projector back', self.do_restore, bg=BG); self.b_restore.pack(side='right', padx=(0, 12))
-        self.b_stop = RoundButton(head, '■  Stop', self.stop, kind='danger', bg=BG); self.b_stop.pack(side='right', padx=(0, 8))
-        RoundButton(head, '⚙  Settings', self.open_settings, bg=BG).pack(side='right', padx=(0, 8))
+        self.b_stop = RoundButton(head, 'Stop', self.stop, kind='danger', bg=BG, icon='stop'); self.b_stop.pack(side='right', padx=(0, 10))
+        self.b_restore = RoundButton(head, 'Restore settings', self.do_restore, bg=BG); self.b_restore.pack(side='right', padx=(0, 8))
+        RoundButton(head, 'Settings', self.open_settings, bg=BG, icon='gear').pack(side='right', padx=(0, 8))
         self.b_open = RoundButton(head, 'Open report', self.open_report, bg=BG); self.b_open.pack(side='right', padx=(0, 8))
 
         body = tk.Frame(root, bg=BG); body.pack(fill='both', expand=True)
@@ -665,15 +685,15 @@ class App(tk.Tk):
         else: self.proc.kill()
 
     def on_close(self):
-        if self.busy and not self.quiet and not self.dialog('Quit', 'A step is running. Stop it, put the projector back as it was found and quit?', ('Keep going', 'Quit'), 'warn'): return
+        if self.busy and not self.quiet and not self.dialog('Quit', 'A step is running. Stop it, restore the projector\'s settings and quit?', ('Keep going', 'Quit'), 'warn'): return
         if self.proc: self.stopped = True; self.kill()
         if sweeper.found_pending():
-            self.pill.configure(text='●  Putting the projector back…', colors=(ACCENT_D, ACCENT_D, '#9cc5f5')); self.update_idletasks()
+            self.pill.configure(text='Restoring settings…', colors=(ACCENT_D, ACCENT_D, '#9cc5f5')); self.update_idletasks()
             try: subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=120, stdin=subprocess.DEVNULL, capture_output=True)
             except subprocess.TimeoutExpired: pass
             if sweeper.found_pending():
-                self.dialog('Projector not put back', 'The projector did not answer, so its settings are not back as they were found. They are noted: open this app again '
-                            'when the projector is on and it will offer to put them back.', kind='error')
+                self.dialog('Settings not restored', 'The projector did not answer, so it still has the settings it was measuring with. Its own are noted: open this app again '
+                            'when the projector is on and it will offer to restore them.', kind='error')
         self.destroy()
 
     # ------------------------------------------------------------ the steps
@@ -689,8 +709,8 @@ class App(tk.Tk):
     def offer_restore(self):
         """an earlier run was cut off before the projector was put back"""
         f = sweeper.found_pending()
-        if f and not self.busy and self.dialog('Put the projector back?', 'A run on %s did not finish, and the projector was not put back as it was found.' % f['t'][:16],
-                                               ('Not now', 'Put it back'), 'warn'): self.do_restore()
+        if f and not self.busy and self.dialog('Restore the projector\'s settings?', 'A run on %s did not finish, so the projector still has the settings it was measuring with.' % f['t'][:16],
+                                               ('Not now', 'Restore'), 'warn'): self.do_restore()
 
     def since_ok(self):
         since = self.v_since.get().strip()
@@ -724,7 +744,7 @@ class App(tk.Tk):
             self.dialog('Target white', 'The target white is two numbers, x and y, like 0.3127 and 0.3290 for D65.'); return
         if not self.since_ok() or not self.warm_ok(): return
         def done():
-            if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector is back as it was found.'
+            if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector has its own settings back.'
                            % sweeper.target_name([x, y]), ('Close', 'Open report')):
                 self.open_report()
         self.chain(self.session_cmds(lambda S: not S or len(S.get('sweep', {})) == len(APS)) +
@@ -764,12 +784,12 @@ class App(tk.Tk):
 
     def update_pill(self):
         m = self.warm_min({'ld100_since': self.v_since.get().strip()}); p = self.proj
-        if self.busy and not self.quiet: text, fg, bg = '●  Measuring…', '#9cc5f5', ACCENT_D
-        elif self.busy: text, fg, bg = '●  Checking the projector…', SUB, BTN
-        elif p and p[0] == 'err': text, fg, bg = '●  Projector not answering · retry', RED, '#3a1d20'
-        elif m is None: text, fg, bg = '●  Enter the LD Power time', SUB, BTN
-        elif m < sweeper.WARM_MIN: text, fg, bg = '●  Warming up · %d min to go' % (sweeper.WARM_MIN - m), AMBER, '#3a2c17'
-        else: text, fg, bg = '●  Ready · LD 100 for %d min' % m, GREEN, '#173a20'
+        if self.busy and not self.quiet: text, fg, bg = 'Measuring…', '#9cc5f5', ACCENT_D
+        elif self.busy: text, fg, bg = 'Checking the projector…', SUB, BTN
+        elif p and p[0] == 'err': text, fg, bg = 'Projector not answering · retry', RED, '#3a1d20'
+        elif m is None: text, fg, bg = 'Enter the LD Power time', SUB, BTN
+        elif m < sweeper.WARM_MIN: text, fg, bg = 'Warming up · %d min to go' % (sweeper.WARM_MIN - m), AMBER, '#3a2c17'
+        else: text, fg, bg = 'Ready · LD 100 for %d min' % m, GREEN, '#173a20'
         self.pill.configure(text=text, colors=(bg, bg, fg))
         if m is not None and hasattr(self, 'l_warm'):
             self.l_warm.configure(text=('%d min at LD Power 100: ready to measure' % m) if m >= sweeper.WARM_MIN else
