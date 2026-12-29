@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""NZ500 aperture sweep: a diffuser correction, then white calibration and contrast at every aperture.
+"""JVC NZ Aperture Sweeper: a diffuser correction, then white calibration and contrast at every lens aperture
+of a JVC DLA-NZ series laser projector.
 
 Plain-language guide: README.md next to this file.
 
@@ -10,7 +11,7 @@ Plain-language guide: README.md next to this file.
                            Gain red/green/blue (each change checked with a new reading), then contrast
 5. report / restore        results.csv, report.html, report.png / settings put back as they were
 
-The NZ500 CCSS is used for every reading; the diffuser correction goes on top of it. Patterns are 10%
+The model's CCSS is used for every reading; the diffuser correction goes on top of it. Patterns are 10%
 windows from the PGenerator. The projector is driven over its own network control (TCP 20554), so no
 Home Assistant is needed; only one controller may be connected at a time.
 
@@ -22,27 +23,45 @@ Commands (run from anywhere):
   sweep    [--temp 6500k|custom1] [--apertures 0,-1,...] [--redo] [--keep]
   report
   restore
-Set NZAP_SIM=1 to run everything against a simulated projector and meter.
+Addresses and files are set in config.json next to this script (copy config.example.json).
+Set SWEEP_SIM=1 to run everything against a simulated projector and meter.
 """
 import argparse, datetime as dt, hashlib, json, math, os, queue, re, shutil, socket, subprocess, sys, threading, time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SESS_DIR = os.environ.get('NZAP_DIR', os.path.join(HERE, 'sessions'))
-SPOTREAD = os.environ.get('NZAP_SPOTREAD', r'C:\Program Files (x86)\JVCKENWOOD\Projector Calibration Software 14 v2.0\ArgyllCMS\spotread.exe')
-CCSS = os.environ.get('NZAP_CCSS', os.path.join(os.environ.get('LOCALAPPDATA', ''), 'JvcAutoCalBettererPatch', 'Corrections', 'JVC_DLA-NZ500_Laser100.ccss'))
-PGEN_HOST = os.environ.get('NZAP_PGEN', '10.0.0.120')
-JVC_HOST = os.environ.get('NZAP_JVC', '10.0.0.208')
+SIM = os.environ.get('SWEEP_SIM') == '1'
+
+# ---------------------------------------------------------------- settings: config.json, then SWEEP_* environment variables
+_AUTOCAL_SPOTREAD = r'C:\Program Files (x86)\JVCKENWOOD\Projector Calibration Software 14 v2.0\ArgyllCMS\spotread.exe'
+def _settings():
+    c = dict(projector='', pgenerator='', ccss='', spotread='', model_name='', aperture_min=-15, password_style='hash',
+             password_file=os.path.join(os.path.expanduser('~'), '.jvc-nz-aperture-sweeper', 'projector-password.txt'),
+             sessions=os.path.join(HERE, 'sessions'))
+    f = os.environ.get('SWEEP_CONFIG', os.path.join(HERE, 'config.json'))
+    if os.path.exists(f):
+        try: c.update({k: v for k, v in json.load(open(f, encoding='utf8')).items() if not k.startswith('_')})
+        except ValueError as e: sys.exit('config.json is not valid JSON: %s' % e)
+    for k in list(c):
+        if os.environ.get('SWEEP_' + k.upper()): c[k] = os.environ['SWEEP_' + k.upper()]
+    if not c['spotread']: c['spotread'] = shutil.which('spotread') or _AUTOCAL_SPOTREAD
+    for k in ('ccss', 'spotread', 'password_file', 'sessions'):
+        if c[k]: c[k] = os.path.expandvars(os.path.expanduser(c[k]))
+    return c
+CFG = _settings()
+SESS_DIR, SPOTREAD, CCSS, PW_FILE = CFG['sessions'], CFG['spotread'], CFG['ccss'], CFG['password_file']
+PGEN_HOST = CFG['pgenerator'] or ('pgenerator.sim' if SIM else '')
+JVC_HOST = CFG['projector'] or ('projector.sim' if SIM else '')
 JVC_PORT = 20554
-# The projector's network password, if it has one, is read from this file (or NZAP_JVC_PASSWORD).
-# Keep the file outside any repository. The tool never prints it or stores it.
-PW_FILE = os.environ.get('NZAP_JVC_PASSWORD_FILE', os.path.join(os.path.expanduser('~'), '.nz500-aperture', 'projector-password.txt'))
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-SIM = os.environ.get('NZAP_SIM') == '1'
+MODELS = {'D8A2': 'DLA-NZ500'}            # model codes seen so far (the projector's MD answer); others show as their code
+def need(value, what):
+    if not value and not SIM: sys.exit('Set %s in config.json (copy config.example.json to start).' % what)
+    return value
 
 WINDOW = (1295, 683)                      # 10% of a 4096 x 2160 frame, as in the AutoCal work
 D65 = (0.3127, 0.3290)
-APERTURES = list(range(0, -16, -1))
+APERTURES = list(range(0, int(CFG['aperture_min']) - 1, -1))
 GAIN_MIN, GAIN_MAX = -255, 0
 POS_FLAGS = {'screen': ['-p'], 'beam': ['-a']}
 PATTERNS = dict(W=(255, 255, 255), R=(255, 0, 0), G=(0, 255, 0), B=(0, 0, 255), K=(0, 0, 0))
@@ -80,7 +99,7 @@ def dE_scaled(a, b, ref_Y):
 def nap(sec):
     if not SIM: time.sleep(sec)
 
-# ---------------------------------------------------------------- simulated projector and meter (NZAP_SIM=1)
+# ---------------------------------------------------------------- simulated projector and meter (SWEEP_SIM=1)
 _sim = dict(pattern='K', ap=0, temp='02', gains={'02': [-4, -9, -22], '0A': [0, 0, 0], '09': [0, 0, 0]}, pos='screen')
 _SIM_P = np.array([[.62, .20, .17], [.30, .70, .07], [.01, .09, .98]])     # native primaries, columns R G B
 _SIM_TEMP = {'09': (1, 1, 1), '02': (.97, .93, .90), '0A': (.97, .93, .90)}   # what each color temperature does to the channels
@@ -102,6 +121,7 @@ def show(name):
     _sim['pattern'] = name
     if SIM: return
     r, g, b = PATTERNS[name]
+    need(PGEN_HOST, 'the PGenerator\'s address ("pgenerator")')
     cmd = 'RGB=RECTANGLE;%d,%d;100;%d,%d,%d;0,0,0;-1,-1' % (*WINDOW, r, g, b)
     try: s = socket.create_connection((PGEN_HOST, 85), timeout=5)
     except OSError as e: raise PgenError(str(e))
@@ -129,25 +149,30 @@ class Jvc:
         self.s = None; self.last = 0
         if not SIM: self._connect()
     def _password(self):
-        pw = os.environ.get('NZAP_JVC_PASSWORD')
-        if pw is None and os.path.exists(PW_FILE):
+        pw = os.environ.get('SWEEP_PASSWORD')
+        if pw is None and PW_FILE and os.path.exists(PW_FILE):
             pw = open(PW_FILE, encoding='utf8').read().strip()
         return pw or None
-    def _connect(self):
-        try: self.s = socket.create_connection((JVC_HOST, JVC_PORT), timeout=5)
+    def _try(self, pw, style):
+        try: self.s = socket.create_connection((need(JVC_HOST, 'the projector\'s address ("projector")'), JVC_PORT), timeout=5)
         except OSError as e: raise JvcError('no answer from the projector at %s:%d (%s). Is it on its network, with network control on?' % (JVC_HOST, JVC_PORT, e))
         hello = self._exact(5)
         if hello == b'PJ_NG': raise JvcError('the projector is busy or another controller is connected. Turn off Home Assistant\'s JVC integration (and close AutoCal) for the run.')
         if hello != b'PJ_OK': raise JvcError('unexpected greeting from the projector: %r' % hello)
-        pw = self._password()
-        if pw: self.s.sendall(b'PJREQ_' + hashlib.sha256((pw + 'JVCKWPJ').encode()).hexdigest().upper().encode())
+        if style == 'hash': self.s.sendall(b'PJREQ_' + hashlib.sha256((pw + 'JVCKWPJ').encode()).hexdigest().upper().encode())   # 2024 models
+        elif style == 'plain': self.s.sendall(b'PJREQ_' + pw.encode()[:16].ljust(16, b'\0'))                                  # 2021 models
         else: self.s.sendall(b'PJREQ')
         ans = self._exact(5)
-        if ans == b'PJNAK':
-            raise JvcError('the projector refused the login: it needs its network password. Put it in %s (one line, nothing else).' % PW_FILE if not pw
-                           else 'the projector refused the password in %s.' % (PW_FILE if not os.environ.get('NZAP_JVC_PASSWORD') else 'NZAP_JVC_PASSWORD'))
-        if ans != b'PJACK': raise JvcError('unexpected login answer from the projector: %r' % ans)
-        self.last = time.time()
+        if ans == b'PJACK': return True
+        self.close()
+        if ans == b'PJNAK': return False
+        raise JvcError('unexpected login answer from the projector: %r' % ans)
+    def _connect(self):
+        pw = self._password()
+        style = (CFG['password_style'] if CFG['password_style'] in ('hash', 'plain') else 'hash') if pw else None
+        if self._try(pw, style): self.last = time.time(); return
+        if not pw: raise JvcError('the projector refused the login: it needs its network password. Put it in %s (one line, nothing else).' % PW_FILE)
+        raise JvcError('the projector refused the password (from %s).' % ('SWEEP_PASSWORD' if os.environ.get('SWEEP_PASSWORD') else PW_FILE))
     def _exact(self, n, timeout=5):
         self.s.settimeout(timeout); b = b''
         while len(b) < n:
@@ -229,12 +254,15 @@ class Jvc:
         elif cmd == 'PMCL': _sim['temp'] = value
         elif cmd in ('PMGR', 'PMGG', 'PMGB'):
             if _sim['temp'] == '09': return            # gains are fixed in High Bright
-            if _sim['temp'] == '02' and os.environ.get('NZAP_SIM_FIXED_6500') == '1': return
+            if _sim['temp'] == '02' and os.environ.get('SWEEP_SIM_FIXED_6500') == '1': return
             _sim['gains'][_sim['temp']][('PMGR', 'PMGG', 'PMGB').index(cmd)] = _num(value)
 
 def projector_state(j):
     st = dict(power=j.get('PW'))
     if st['power'] != '1': raise JvcError('the projector is not on (power state %s)' % st['power'])
+    try: st['model_code'] = j.get('MD').split()[-1]
+    except (JvcError, IndexError): st['model_code'] = None
+    st['model'] = CFG['model_name'] or MODELS.get(st['model_code']) or ('model code %s' % st['model_code'] if st['model_code'] else 'unknown model')
     for k, c in (('signal', 'SC'), ('picture_mode', 'PMPM'), ('color_profile', 'PMPR'), ('gamma', 'PMGT'), ('dynamic_control', 'PMDC'), ('laser_current', 'PMCV')):
         try: st[k] = j.get(c)
         except JvcError: st[k] = None
@@ -250,7 +278,8 @@ class Meter:
     def __init__(self, pos):
         self.pos = pos
         if SIM: return
-        for f, what in ((SPOTREAD, 'spotread'), (CCSS, 'NZ500 CCSS')):
+        need(CCSS, 'the path to your projector\'s CCSS file ("ccss")')
+        for f, what in ((SPOTREAD, 'spotread'), (CCSS, 'CCSS')):
             if not os.path.exists(f): raise MeterError('%s not found: %s' % (what, f))
         env = dict(os.environ, ARGYLL_NOT_INTERACTIVE='1')
         args = [SPOTREAD, *POS_FLAGS[pos], '-c', '1', '-x', '-X', CCSS]
@@ -357,6 +386,9 @@ def cmd_check(a):
     j = Jvc()
     try:
         st = projector_state(j)
+        print('  %s (model code %s)' % (st['model'], st['model_code']))
+        if not CFG['model_name'] and st['model_code'] not in MODELS:
+            print('  NOTE: this model code is new to the tool. Put its name in config.json as "model_name" for the reports.')
         print('  on; signal %s; picture mode %s; color profile %s; gamma %s; Dynamic Control %s; laser current %s'
               % (st['signal'], st['picture_mode'], st['color_profile'], st['gamma'], st['dynamic_control'], st['laser_current']))
         print('  aperture %d; color temperature %s; gains %s' % (st['aperture'], TEMP_NAMES.get(st['temp'], st['temp']), gstr(st['gains'])))
@@ -364,7 +396,7 @@ def cmd_check(a):
         if st['signal'] == '0': print('  WARNING: no signal. Is the receiver on "PGen"?')
     finally: j.close()
     print('spotread:', SPOTREAD, '(found)' if os.path.exists(SPOTREAD) or SIM else '(MISSING)')
-    print('CCSS:    ', CCSS, '(found)' if os.path.exists(CCSS) or SIM else '(MISSING)')
+    print('CCSS:    ', CCSS or '(not set)', '(found)' if SIM or (CCSS and os.path.exists(CCSS)) else '(MISSING: set "ccss" in config.json)')
     show('K'); print('pattern generator %s: answered' % PGEN_HOST)
     if a.meter:
         show('W'); m = Meter(a.meter)
@@ -380,11 +412,13 @@ def cmd_new(a):
     try: st = projector_state(j)
     finally: j.close()
     os.makedirs(os.path.join(SESS_DIR, a.name), exist_ok=True)
-    S = dict(name=a.name, created=now(), ld100_since=a.ld100_since, sim=SIM, spotread=SPOTREAD, ccss=os.path.basename(CCSS),
+    S = dict(name=a.name, created=now(), ld100_since=a.ld100_since, sim=SIM, spotread=SPOTREAD, ccss=os.path.basename(CCSS) if CCSS else ('sim.ccss' if SIM else ''),
+             model=st['model'], model_code=st['model_code'], apertures=APERTURES,
              window='10%% (%dx%d of 4096x2160)' % WINDOW, projector=JVC_HOST, start_state=st, laser_current=st['laser_current'],
              before=dict(aperture=st['aperture'], temp=st['temp'], gains={st['temp']: st['gains']}),
              readings=[], baseline={}, sweep={}, p_samples=[])
     save(S); open(os.path.join(SESS_DIR, 'current.txt'), 'w').write(a.name)
+    print('%s, model code %s' % (st['model'], st['model_code']))
     print('session %s started. Saved to put back later: aperture %d, color temperature %s, its gains %s.'
           % (a.name, st['aperture'], TEMP_NAMES.get(st['temp'], st['temp']), gstr(st['gains'])))
     if st['dynamic_control'] not in ('0', None): print('WARNING: Dynamic Control is on. Turn it off before measuring.')
@@ -436,7 +470,7 @@ def cmd_fit(a):
         rows.append(dict(color=n, screen_xy=[round(c, 4) for c in xy(Sc[i])], beam_xy=[round(c, 4) for c in xy(L[i])],
                          diffuser_shift_dE=round(dE_scaled(L[i] * sc, Sc[i], Y), 2), after_correction_dE=round(dE_scaled(M @ L[i], Sc[i], Y), 2)))
     C = dict(made=now(), session=S['name'], ccss=S['ccss'], meter_flags_beam=POS_FLAGS['beam'], meter_flags_screen=POS_FLAGS['screen'],
-             note='Multiply XYZ read with the NZ500 CCSS through the diffuser (spotread -a) by this matrix to get XYZ as read off the screen. '
+             note='Multiply XYZ read with the CCSS named here through the diffuser (spotread -a) by this matrix to get XYZ as read off the screen. '
                   'Colors hold anywhere in the beam and at any aperture; brightness only with the meter where it was for the beam baseline.',
              matrix=M.round(6).tolist(), minutes_between_baselines=round(gap, 1), check=rows)
     for f in (os.path.join(SESS_DIR, S['name'], 'diffuser_correction.json'), os.path.join(SESS_DIR, 'diffuser_correction.json')):
@@ -459,7 +493,7 @@ def cmd_sweep(a):
     S = load(); M, src = load_matrix(S); _sim['pos'] = 'beam'
     temp = TEMPS[a.temp]
     aps = [int(x) for x in a.apertures.split(',')] if a.apertures else APERTURES
-    if any(ap not in APERTURES for ap in aps): sys.exit('apertures run from 0 to -15')
+    if any(ap not in APERTURES for ap in aps): sys.exit('apertures run from 0 to %d (set "aperture_min" in config.json for another range)' % APERTURES[-1])
     todo = [ap for ap in aps if a.redo or str(ap) not in S['sweep']]
     if not todo: sys.exit('Every aperture asked for is done already (use --redo to measure again).')
     print('sweep at %s, diffuser correction from %s, %d apertures: %s' % (TEMP_NAMES[temp], src, len(todo), gstr(todo)))
@@ -554,7 +588,7 @@ def nice(hi):
 
 def cmd_report(a):
     S = load(); F = S['sweep']; d = os.path.join(SESS_DIR, S['name'])
-    aps = [ap for ap in APERTURES if str(ap) in F]
+    aps = sorted((int(k) for k in F), reverse=True)
     if not aps: sys.exit('Nothing swept yet.')
     W0 = F['0']['W'][1] if '0' in F else None
     rows = []
@@ -584,15 +618,15 @@ def cmd_report(a):
         C = S['fit']
         fit = ('<table><tr><th>Color</th><th>Screen x, y</th><th>Diffuser x, y</th><th>Shift</th></tr>' +
                ''.join('<tr><td>%s</td><td>%.4f, %.4f</td><td>%.4f, %.4f</td><td>%.2f</td></tr>' % (r['color'].capitalize(), *r['screen_xy'], *r['beam_xy'], r['diffuser_shift_dE']) for r in C['check']) +
-               '</table><p class="f">Aperture 0, High Bright, NZ500 CCSS on both. Shift is dE ITP with brightness matched; the correction takes it to zero. Baselines %.0f min apart.</p>' % C['minutes_between_baselines'])
+               '</table><p class="f">Aperture 0, High Bright, the same CCSS on both. Shift is dE ITP with brightness matched; the correction takes it to zero. Baselines %.0f min apart.</p>' % C['minutes_between_baselines'])
     else: fit = '<p class="f">Correction from %s.</p>' % load_matrix(S)[1]
     leg = lambda items: '<div class="leg">' + ''.join(f'<span><b class="k" style="background:{c}"></b>{n}</span>' for c, n in items) + '</div>'
     css = f'''*{{box-sizing:border-box}}body{{margin:0;background:{BG};color:{INK};font-family:"Segoe UI",sans-serif;padding:48px 60px;width:1600px}}h1{{font-size:44px;margin:0 0 8px;font-weight:700}}p{{margin:0;color:{SUB};font-size:20px;line-height:1.45}}h2{{font-size:25px;margin:34px 0 4px;font-weight:600}}.leg{{display:flex;gap:30px;margin:10px 0 8px;font-size:18px;color:{INK}}}.leg span{{display:flex;align-items:center;gap:10px}}b.k{{width:26px;height:6px;border-radius:3px;display:inline-block}}.r{{display:flex;justify-content:space-between}}svg{{display:block;font-family:"Segoe UI",sans-serif}}table{{border-collapse:collapse;font-size:17px;margin-top:8px;font-variant-numeric:tabular-nums}}td,th{{padding:8px 14px;text-align:right;color:{SUB};font-weight:400;border-bottom:1px solid {GR}}}td:first-child,th:first-child{{text-align:left;color:{INK}}}.f{{font-size:16px;margin-top:10px}}'''
     mins = [r['minutes_at_ld100'] for r in rows]
     when = (' Measured %d to %d minutes after LD Power was last changed.' % (min(mins), max(mins))) if min(mins) != max(mins) else ' Measured %d minutes after LD Power was last changed.' % mins[0]
     temp = TEMP_NAMES.get(F[str(aps[0])]['temp'], '')
-    html = f'''<meta charset="utf-8"><style>{css}</style><h1>NZ500 at every lens aperture</h1>
-<p>LD Power 100, {temp}, white calibrated to D65 with Gain red, green and blue at each aperture. 10% window, i1 Display Pro in the beam with its diffuser, NZ500 CCSS plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
+    html = f'''<meta charset="utf-8"><style>{css}</style><h1>JVC {S.get('model', '')} at every lens aperture</h1>
+<p>LD Power 100, {temp}, white calibrated to D65 with Gain red, green and blue at each aperture. 10% window, i1 Display Pro in the beam with its diffuser, CCSS {S['ccss']} plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
 <h2>Contrast, full white window against full black</h2>{con}
 <div class="r"><div><h2>Light, % of aperture 0</h2>{light}</div>
 <div><h2>Gains that give D65</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>

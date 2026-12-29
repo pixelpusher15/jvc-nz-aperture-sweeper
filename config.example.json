@@ -1,0 +1,11 @@
+{
+  "_note": "Copy this file to config.json and fill it in. config.json stays out of git.",
+  "projector": "192.168.1.50",
+  "pgenerator": "192.168.1.60",
+  "ccss": "C:/path/to/your-projector.ccss",
+  "spotread": "",
+  "model_name": "",
+  "aperture_min": -15,
+  "password_file": "~/.jvc-nz-aperture-sweeper/projector-password.txt",
+  "password_style": "hash"
+}

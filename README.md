@@ -1,13 +1,37 @@
-# NZ500 aperture sweep
+# JVC NZ Aperture Sweeper
 
-Measures a JVC DLA-NZ500 at every lens aperture (0 to -15) at LD Power 100. It calibrates white to D65
-at each one, then records contrast and light. It needs only the projector, a PGenerator, an
-i1 Display Pro with ArgyllCMS's spotread, and the NZ500 CCSS. No Home Assistant: the tool drives the
-projector over JVC's own network control.
+Measures a JVC DLA-NZ series laser projector at every lens aperture (0 to -15) at LD Power 100. It
+calibrates white to D65 at each one, then records contrast and light. It needs only the projector, a
+PGenerator, an i1 Display Pro with ArgyllCMS's spotread, and a CCSS file for your model. No Home
+Assistant: the tool drives the projector over JVC's own network control.
 
-Everything uses 10% windows from the PGenerator, and the meter always uses the NZ500 CCSS
-(`JVC_DLA-NZ500_Laser100.ccss`). Argyll takes only one correction file per reading, so the tool applies
-the diffuser correction itself, on top of the CCSS reading.
+Everything uses 10% windows from the PGenerator, and the meter always uses your CCSS. Argyll takes only
+one correction file per reading, so the tool applies the diffuser correction itself, on top of the CCSS
+reading.
+
+**Tested so far:** written for a DLA-NZ500 (model code D8A2) and tested with a simulator; a full run on
+real hardware is still to come. The other NZ models use the same public network commands, but nobody
+has tried it on one yet. `check` shows what
+your projector reports; please open an issue with the result if it is not an NZ500.
+
+## Setting up
+
+1. Install Python 3 and numpy (`pip install -r requirements.txt`).
+2. Copy `config.example.json` to `config.json` and fill it in. git leaves `config.json` out.
+
+| Setting | What it is |
+|---|---|
+| `projector` | The projector's network address. Network control must be on in its menu |
+| `pgenerator` | The PGenerator's address |
+| `ccss` | Path to the CCSS file for your model and meter |
+| `spotread` | Path to ArgyllCMS's `spotread`. Empty: the one on your PATH, else the one that comes with JVC's AutoCal |
+| `model_name` | Name for reports, if the tool doesn't know your model code (it shows a note if so) |
+| `aperture_min` | The lowest aperture, -15 on the models known so far |
+| `password_file` | Where the projector's network password is kept, if it has one (below) |
+| `password_style` | `hash` (the default) for newer models such as the NZ500 and NZ700; `plain` for the 2021 models such as the NZ7, NZ8 and NZ9, whose password login is a menu setting that sends it unscrambled. If one is refused, try the other |
+
+Any setting can also be given as an environment variable: `SWEEP_` and the name in capitals, such as
+`SWEEP_PROJECTOR`. `SWEEP_SIM=1` runs everything against a simulated projector and meter, for testing.
 
 ## How it works
 
@@ -50,9 +74,8 @@ laser current and saves nothing to the projector's calibration memory.
 - **Home Assistant's JVC integration off** (or any other controller): the projector takes one
   network connection at a time and refuses the tool while another is connected.
 - **Network password.** If the projector has one, put it on one line in
-  `%USERPROFILE%\.nz500-aperture\projector-password.txt`, or set `NZAP_JVC_PASSWORD_FILE` to another
-  file, or set `NZAP_JVC_PASSWORD`. Keep it out of any repository. The tool hashes it as JVC requires
-  and never prints or saves it.
+  `~/.jvc-nz-aperture-sweeper/projector-password.txt` (in Windows, `%USERPROFILE%\.jvc-nz-aperture-sweeper\`),
+  or wherever `password_file` says. Keep it out of any repository. The tool never prints or saves it.
 
 ## Placing the meter
 
@@ -78,8 +101,8 @@ aperture. About 15 to 20 minutes in all.
 
 ## Commands
 
-Needs Python 3 with numpy (`pip install -r requirements.txt`). Run with `python aperture.py ...`
-(from any folder). The report image is made with Microsoft Edge, if it is installed.
+Run with `python sweeper.py ...` (from any folder). The report image is made with Microsoft Edge, if it
+is installed; `report.html` opens in any browser.
 
 | Command | What it does |
 |---|---|
@@ -94,9 +117,5 @@ Needs Python 3 with numpy (`pip install -r requirements.txt`). Run with `python 
 
 Sessions are saved in `sessions/<name>/` next to the script (git leaves that folder out): every raw
 reading, with its time, aperture, color temperature and gains, is in `session.json`. The latest
-correction is also kept as `sessions/diffuser_correction.json`. `NZAP_DIR` puts sessions somewhere else. A later sweep in a new session uses it if
-that session has no baselines of its own.
-
-Addresses, if yours differ: `NZAP_JVC` (projector, default 10.0.0.208), `NZAP_PGEN` (PGenerator,
-default 10.0.0.120), `NZAP_SPOTREAD`, `NZAP_CCSS`. `NZAP_SIM=1` runs everything against a simulated
-projector and meter, for testing.
+correction is also kept as `sessions/diffuser_correction.json`; a later sweep in a new session uses it
+if that session has no baselines of its own. The `sessions` setting puts them somewhere else.
