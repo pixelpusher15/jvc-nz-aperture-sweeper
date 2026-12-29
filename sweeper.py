@@ -28,16 +28,28 @@ Commands (run from anywhere):
 Addresses and files are set in config.json next to this script (copy config.example.json).
 Set SWEEP_SIM=1 to run everything against a simulated projector and meter.
 """
-import argparse, datetime as dt, getpass, hashlib, json, math, os, queue, re, shutil, socket, subprocess, sys, threading, time
+import argparse, datetime as dt, getpass, glob, hashlib, json, math, os, queue, re, shutil, socket, subprocess, sys, threading, time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIM = os.environ.get('SWEEP_SIM') == '1'
 
 # ---------------------------------------------------------------- settings: config.json, then SWEEP_* environment variables
-_AUTOCAL_SPOTREAD = r'C:\Program Files (x86)\JVCKENWOOD\Projector Calibration Software 14 v2.0\ArgyllCMS\spotread.exe'
+ARGYLL_URL = 'https://www.argyllcms.com/downloadwin.html'
+def find_spotread():
+    """ArgyllCMS's spotread: on the PATH, with JVC's AutoCal, or unzipped in one of the usual places"""
+    e = lambda k: os.environ.get(k, ''); home = os.path.expanduser('~')
+    hit = shutil.which('spotread')
+    if hit: return hit
+    for g in (os.path.join(e('ProgramFiles(x86)'), 'JVCKENWOOD', '*', 'ArgyllCMS', 'spotread.exe'), os.path.join(e('ProgramFiles'), 'JVCKENWOOD', '*', 'ArgyllCMS', 'spotread.exe'),
+              *(os.path.join(d, 'Argyll*', 'bin', 'spotread.exe') for d in (e('ProgramFiles'), e('ProgramFiles(x86)'), 'C:\\', 'C:\\Tools', HERE, home, os.path.join(e('APPDATA'), 'DisplayCAL', 'dl'))),
+              *(os.path.join(home, d, 'Argyll*', sub, 'spotread.exe') for d in ('Downloads', 'Desktop', 'Documents') for sub in ('bin', os.path.join('*', 'bin'))),
+              '/Applications/Argyll*/bin/spotread', '/usr/bin/spotread', '/usr/local/bin/spotread'):
+        hits = sorted(glob.glob(g)) if os.path.isabs(g) else []
+        if hits: return hits[-1]
+    return ''
 def _settings():
-    c = dict(projector='', pgenerator='', ccss='', spotread='', model_name='', aperture_min=-15, password_style='hash',
+    c = dict(projector='', pgenerator='', ccss='', spotread='', model_name='', aperture_min=-15, password_style='hash', meter='',
              sessions=os.path.join(HERE, 'sessions'))
     f = os.environ.get('SWEEP_CONFIG', os.path.join(HERE, 'config.json'))
     if os.path.exists(f):
@@ -45,12 +57,15 @@ def _settings():
         except ValueError as e: sys.exit('config.json is not valid JSON: %s' % e)
     for k in list(c):
         if os.environ.get('SWEEP_' + k.upper()): c[k] = os.environ['SWEEP_' + k.upper()]
-    if not c['spotread']: c['spotread'] = shutil.which('spotread') or _AUTOCAL_SPOTREAD
+    if not c['spotread']: c['spotread'] = find_spotread()
     for k in ('ccss', 'spotread', 'sessions'):
         if c[k]: c[k] = os.path.expandvars(os.path.expanduser(c[k]))
     return c
 CFG = _settings()
-SESS_DIR, SPOTREAD, CCSS = CFG['sessions'], CFG['spotread'], CFG['ccss']
+SESS_DIR, SPOTREAD = CFG['sessions'], CFG['spotread']
+NO_CCSS = CFG['ccss'].strip().lower() == 'none'       # chosen on purpose: read without a correction file
+CCSS = '' if NO_CCSS else CFG['ccss']
+def ccss_name(): return 'none' if NO_CCSS else os.path.basename(CCSS) if CCSS else 'sim.ccss' if SIM else ''
 PGEN_HOST = CFG['pgenerator'] or ('pgenerator.sim' if SIM else '')
 JVC_HOST = CFG['projector'] or ('projector.sim' if SIM else '')
 JVC_PORT = 20554
@@ -164,6 +179,7 @@ def _num(h):
 
 class Jvc:
     """JVC's public commands: '!' sets, '?' reads; header 89 01, end 0A. One command at a time."""
+    host = JVC_HOST
     def __init__(self, patience=12):
         self.s = None; self.last = 0
         end = time.time() + patience
@@ -173,8 +189,9 @@ class Jvc:
                 if 'password' in str(e) or time.time() > end: raise
                 self.close(); time.sleep(3)
     def _try(self, pw, style):
-        try: self.s = socket.create_connection((need(JVC_HOST, 'the projector\'s address ("projector")'), JVC_PORT), timeout=5)
-        except OSError as e: raise JvcError('no answer from the projector at %s:%d (%s). Is it on its network, with network control on?' % (JVC_HOST, JVC_PORT, e))
+        try: self.s = socket.create_connection((need(self.host, 'the projector\'s address ("projector")'), JVC_PORT), timeout=5)
+        except ConnectionRefusedError: raise JvcError('the projector at %s is there but refuses the connection. Another controller may have it (turn off Home Assistant\'s JVC integration, close AutoCal), or network control is off in its menu.' % self.host)
+        except OSError as e: raise JvcError('no answer from the projector at %s:%d (%s). Is it on its network, with network control on?' % (self.host, JVC_PORT, e))
         hello = self._exact(5)
         if hello == b'PJ_NG': raise JvcError('the projector is busy or another controller is connected. Turn off Home Assistant\'s JVC integration (and close AutoCal) for the run.')
         if hello != b'PJ_OK': raise JvcError('unexpected greeting from the projector: %r' % hello)
@@ -327,26 +344,108 @@ def _keyring():
     except Exception: return None
 def keystore_name():
     return {'win32': 'Windows Credential Manager', 'darwin': 'the macOS Keychain'}.get(sys.platform, 'your system\'s password store')
-def saved_password():
+def saved_password(host=None):
     k = _keyring()
-    try: return k.get_password(KEY_SERVICE, JVC_HOST) if k else None
+    try: return k.get_password(KEY_SERVICE, host or JVC_HOST) if k else None
     except Exception: return None
-def save_password(pw):
+def save_password(pw, host=None):
     k = _keyring()
     if not k: return False
-    try: k.set_password(KEY_SERVICE, JVC_HOST, pw); return True
+    try: k.set_password(KEY_SERVICE, host or JVC_HOST, pw); return True
     except Exception: return False
 def forget_password():
     k = _keyring()
     try: k.delete_password(KEY_SERVICE, JVC_HOST); return True
     except Exception: return False
 
+# ---------------------------------------------------------------- finding things, for the setup window
+def _style(): return CFG['password_style'] if CFG['password_style'] in ('hash', 'plain') else 'hash'
+def _jvc_at(host):
+    j = Jvc.__new__(Jvc); j.s = None; j.last = 0; j.host = host; return j
+def model_name(code): return CFG['model_name'] or MODELS.get(code) or ('model code %s' % code if code else 'unknown model')
+
+def probe_projector(host):
+    """(state, text): 'ok' and the model, 'password', 'busy' or 'none'. Reads only"""
+    if SIM: return 'ok', 'DLA-NZ500'
+    end = time.time() + 9
+    while True:
+        j = _jvc_at(host); pw = saved_password(host)
+        try:
+            if not j._try(pw, _style() if pw else None): return 'password', 'The saved password was refused.' if pw else 'It needs its network password.'
+            code = j.get('MD').split()[-1]
+            return 'ok', model_name(code)
+        except (JvcError, OSError, IndexError) as e:
+            m = str(e); wait = 'busy' in m or 'refuses' in m      # it can need a moment after the last connection
+            if wait and time.time() < end: j.close(); time.sleep(2); continue
+            if 'refuses' in m: return 'busy', 'It is there, but refuses the connection. Another controller may have it: turn off Home Assistant\'s JVC integration, and close AutoCal. Or network control is off in its menu.'
+            if 'busy' in m: return 'busy', 'Another controller has it. Turn off Home Assistant\'s JVC integration, and close AutoCal.'
+            return 'none', 'Not answering. Is it plugged in, with network control on in its menu?'
+        finally: j.close()
+
+def probe_pgen(host):
+    if SIM: return True
+    try: socket.create_connection((host, 85), timeout=3).close(); return True
+    except OSError: return False
+
+def _local_nets():
+    ips = set()
+    try: ips |= set(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError: pass
+    return sorted({ip.rsplit('.', 1)[0] for ip in ips if re.match(r'(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.', ip)})[:4]
+def find_on_network(what, hosts=None):
+    """addresses on this computer's own home network where a JVC projector (or a PGenerator) answers"""
+    from concurrent.futures import ThreadPoolExecutor
+    port = JVC_PORT if what == 'projector' else 85
+    def look(h):
+        try:
+            with socket.create_connection((h, port), timeout=1.0) as c:
+                if what != 'projector': return h
+                c.settimeout(2); return h if c.recv(5).startswith(b'PJ_') else None
+        except OSError: return None
+    hosts = hosts or ['%s.%d' % (n, i) for n in _local_nets() for i in range(1, 255)]
+    with ThreadPoolExecutor(64) as ex: return [h for h in ex.map(look, hosts) if h]
+
+def argyll_info(spotread):
+    """(version, meters) as spotread lists them; takes no reading. meters: dicts with index and name"""
+    if SIM: return '3.5.0', [dict(index=1, name='simulated meter')]
+    if not spotread or not os.path.exists(spotread): return None, []
+    try: o = subprocess.run([spotread, '-?'], capture_output=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.TimeoutExpired): return None, []
+    return parse_argyll((o.stdout + o.stderr).decode('latin1'))
+def parse_argyll(text):
+    v = re.search(r'Version\s+([\d.]+)', text); meters = []; seen = {}
+    for i, name in re.findall(r"^\s+(\d+) = '[^'(]*\((.+)\)'\s*$", text, re.M):     # a plain COM port has no name: not a meter
+        seen[name] = seen.get(name, 0) + 1
+        meters.append(dict(index=int(i), name=name if seen[name] == 1 else '%s #%d' % (name, seen[name])))
+    return (v.group(1) if v else None), meters
+
+def list_ccss(spotread='', model=''):
+    """correction files on this computer, the ones for this model first: dicts with path, name, about, match"""
+    e = lambda k: os.environ.get(k) or os.path.join(HERE, '-'); out = {}
+    dirs = [os.path.join(HERE, 'corrections'), os.path.join(e('LOCALAPPDATA'), 'JvcAutoCalBettererPatch', 'Corrections'), os.path.join(e('APPDATA'), 'ArgyllCMS'),
+            os.path.join(e('ProgramData'), 'ArgyllCMS'), os.path.join(e('APPDATA'), 'DisplayCAL'), os.path.join(os.path.expanduser('~'), 'Downloads')]
+    if spotread: b = os.path.dirname(spotread); dirs += [os.path.join(b, '..', 'ref'), os.path.join(b, 'ref')]
+    if CCSS: dirs.append(os.path.dirname(CCSS))
+    num = re.search(r'(N[ZPX]\d+|RS\d+)', model or '')
+    for d in dirs:
+        for f in glob.glob(os.path.join(d, '*.ccss')) + glob.glob(os.path.join(d, '*', '*.ccss')):
+            try:
+                with open(f, encoding='utf8', errors='replace') as h: head = h.read(3000)
+            except OSError: continue
+            if not head.startswith('CCSS'): continue
+            g = lambda k: (re.search(r'^%s "(.*)"' % k, head, re.M) or [None, ''])[1]
+            about = g('DISPLAY') or g('DESCRIPTOR') or g('TECHNOLOGY'); name = os.path.splitext(os.path.basename(f))[0]
+            text = name + ' ' + about
+            out.setdefault((name, os.path.getsize(f)), dict(path=os.path.normpath(f), name=name, about=about, technology=g('TECHNOLOGY'),
+                match=bool(num and re.search(num.group(1) + r'(?!\d)', text)), projector=bool(re.search(r'JVC|DLA|projector', text + g('TECHNOLOGY'), re.I))))
+    return sorted(out.values(), key=lambda c: (not c['match'], not c['projector'], c['name'].lower()))
+
 def projector_state(j):
     st = dict(power=j.get('PW'))
     if st['power'] != '1': raise JvcError('the projector is not on (power state %s)' % st['power'])
     try: st['model_code'] = j.get('MD').split()[-1]
     except (JvcError, IndexError): st['model_code'] = None
-    st['model'] = CFG['model_name'] or MODELS.get(st['model_code']) or ('model code %s' % st['model_code'] if st['model_code'] else 'unknown model')
+    st['model'] = model_name(st['model_code'])
     for k, c in (('signal', 'SC'), ('picture_mode', 'PMPM'), ('color_profile', 'PMPR'), ('gamma', 'PMGT'), ('dynamic_control', 'PMDC'), ('laser_current', 'PMCV')):
         try: st[k] = j.get(c)
         except JvcError: st[k] = None
@@ -361,13 +460,18 @@ class MeterError(RuntimeError): pass
 class Meter:
     """one spotread session for many readings"""
     def __init__(self, pos):
-        self.pos = pos
+        self.pos = pos; self.name = 'simulated meter'
         if SIM: return
-        need(CCSS, 'the path to your projector\'s CCSS file ("ccss")')
-        for f, what in ((SPOTREAD, 'spotread'), (CCSS, 'CCSS')):
-            if not os.path.exists(f): raise MeterError('%s not found: %s' % (what, f))
+        if not NO_CCSS: need(CCSS, 'the correction file for your projector ("ccss"; "none" for no correction)')
+        if not SPOTREAD or not os.path.exists(SPOTREAD): raise MeterError('ArgyllCMS was not found. Get it at %s, or choose its spotread in Settings.' % ARGYLL_URL)
+        if not NO_CCSS and not os.path.exists(CCSS): raise MeterError('the correction file was not found: %s' % CCSS)
+        found = argyll_info(SPOTREAD)[1]
+        if not found: raise MeterError('no meter was found. Is it plugged in?')
+        pick = next((m for m in found if m['name'] == CFG['meter']), None) if CFG['meter'] else found[0]
+        if not pick: raise MeterError('the meter chosen in Settings (%s) is not connected. Connected: %s.' % (CFG['meter'], ', '.join(m['name'] for m in found)))
+        self.name = pick['name']
         env = dict(os.environ, ARGYLL_NOT_INTERACTIVE='1')
-        args = [SPOTREAD, *POS_FLAGS[pos], '-c', '1', '-x', '-X', CCSS]
+        args = [SPOTREAD, *POS_FLAGS[pos], '-c', str(pick['index']), '-x'] + ([] if NO_CCSS else ['-X', CCSS])
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         self.q = queue.Queue(); threading.Thread(target=self._pump, daemon=True).start()
         self._wait(r'any other key to take a reading', 40)
@@ -553,8 +657,9 @@ def cmd_check(a):
         if st['dynamic_control'] not in ('0', None): print('  WARNING: Dynamic Control is on. Turn it off before measuring.')
         if st['signal'] == '0': print('  WARNING: no signal. Is the receiver on "PGen"?')
     finally: j.close()
-    print('spotread:', SPOTREAD, '(found)' if os.path.exists(SPOTREAD) or SIM else '(MISSING)')
-    print('CCSS:    ', CCSS or '(not set)', '(found)' if SIM or (CCSS and os.path.exists(CCSS)) else '(MISSING: set "ccss" in config.json)')
+    ver, meters = argyll_info(SPOTREAD)
+    print('ArgyllCMS %s: %s' % (ver or 'MISSING', SPOTREAD or ARGYLL_URL)); print('meters: %s' % (', '.join(m['name'] for m in meters) or 'none connected'))
+    print('correction file: %s' % (CCSS + ('' if SIM or os.path.exists(CCSS) else '  (MISSING)') if CCSS else ccss_name() or 'NOT CHOSEN'))
     show('K'); print('pattern generator %s: answered' % PGEN_HOST)
     if a.meter:
         show('W'); m = Meter(a.meter)
@@ -571,7 +676,7 @@ def cmd_new(a):
     try: st = projector_state(j)
     finally: j.close()
     os.makedirs(os.path.join(SESS_DIR, a.name), exist_ok=True)
-    S = dict(name=a.name, created=now(), ld100_since=a.ld100_since, sim=SIM, spotread=SPOTREAD, ccss=os.path.basename(CCSS) if CCSS else ('sim.ccss' if SIM else ''),
+    S = dict(name=a.name, created=now(), ld100_since=a.ld100_since, sim=SIM, spotread=SPOTREAD, ccss=ccss_name(),
              model=st['model'], model_code=st['model_code'], apertures=APERTURES,
              window='10%% (%dx%d of 4096x2160)' % WINDOW, projector=JVC_HOST, start_state=st, laser_current=st['laser_current'],
              readings=[], baseline={}, sweep={}, p_samples=[])
@@ -582,7 +687,7 @@ def cmd_new(a):
     print('Next, meter on the screen: baseline --pos screen')
 
 def cmd_baseline(a):
-    S = load(); _sim['pos'] = a.pos
+    S = load(); _sim['pos'] = a.pos; same_ccss(S)
     prog('connect', detail=JVC_HOST)
     j = Jvc()
     try:
@@ -594,7 +699,7 @@ def cmd_baseline(a):
         j.set_aperture(0)
         g = None                                  # High Bright has no gains
         nap(APERTURE_WAIT if moved else 2)
-        m = Meter(a.pos)
+        m = Meter(a.pos); S['meter_' + a.pos] = m.name
         try: r = measure(S, m, dict(step='baseline', pos=a.pos, ap=0, temp='09', gains=g), ['W', 'R', 'G', 'B'] * 2, stage='read')   # twice, averaged
         finally: m.close(); blank(); save(S)
     finally:
@@ -631,7 +736,8 @@ def cmd_fit(a):
     for i, n in enumerate(('red', 'green', 'blue', 'white')):
         rows.append(dict(color=n, screen_xy=[round(c, 4) for c in xy(Sc[i])], beam_xy=[round(c, 4) for c in xy(L[i])],
                          diffuser_shift_dE=round(dE_scaled(L[i] * sc, Sc[i], Y), 2), after_correction_dE=round(dE_scaled(M @ L[i], Sc[i], Y), 2)))
-    C = dict(made=now(), session=S['name'], ccss=S['ccss'], meter_flags_beam=POS_FLAGS['beam'], meter_flags_screen=POS_FLAGS['screen'],
+    if S.get('meter_screen') != S.get('meter_beam'): sys.exit('The two baselines were read with different meters: do them again with one.')
+    C = dict(made=now(), session=S['name'], ccss=S['ccss'], meter=S.get('meter_beam'), meter_flags_beam=POS_FLAGS['beam'], meter_flags_screen=POS_FLAGS['screen'],
              note='Multiply XYZ read with the CCSS named here through the diffuser (spotread -a) by this matrix to get XYZ as read off the screen. '
                   'Colors hold anywhere in the beam and at any aperture; brightness only with the meter where it was for the beam baseline.',
              matrix=M.round(6).tolist(), minutes_between_baselines=round(gap, 1), check=rows)
@@ -644,15 +750,23 @@ def cmd_fit(a):
     print('Baselines taken %.0f min apart.%s' % (gap, '  NOTE: over 15 min; the light may have changed in between.' if gap > 15 else ''))
     print('Saved: %s\nNext, meter left where it is: sweep' % os.path.join(SESS_DIR, 'diffuser_correction.json'))
 
+def same_ccss(S):
+    if S['ccss'] != ccss_name(): sys.exit('The correction file is now %s; this session used %s. Start a new session.' % (ccss_name(), S['ccss']))
+def shared_fit():
+    """the last diffuser correction, if it was made with the correction file in use now"""
+    try:
+        with open(os.path.join(SESS_DIR, 'diffuser_correction.json'), encoding='utf8') as f: C = json.load(f)
+    except (OSError, ValueError): return None
+    return C if C.get('ccss') == ccss_name() else None
+
 def load_matrix(S):
     if S.get('fit'): return np.array(S['fit']['matrix']), 'this session', S['fit']
-    f = os.path.join(SESS_DIR, 'diffuser_correction.json')
-    if not os.path.exists(f): sys.exit('No diffuser correction yet: run both baselines, then fit.')
-    C = json.load(open(f, encoding='utf8'))
+    C = shared_fit()
+    if not C: sys.exit('No diffuser correction made with %s yet: run both baselines, then fit.' % ccss_name())
     return np.array(C['matrix']), 'session %s (%s)' % (C['session'], C['made']), C
 
 def cmd_sweep(a):
-    S = load(); M, src, fit = load_matrix(S); _sim['pos'] = 'beam'
+    S = load(); same_ccss(S); M, src, fit = load_matrix(S); _sim['pos'] = 'beam'
     temp = MODES[a.mode]
     if a.white:
         try: TARGET[:] = [float(v) for v in a.white.split(',')]; assert len(TARGET) == 2 and 0 < TARGET[0] < .8 and 0 < TARGET[1] < .9
@@ -678,6 +792,9 @@ def cmd_sweep(a):
                            'Set the Correction of %s to High Bright in the projector\'s menu, then run the sweep with --correction-ready.' % (TEMP_NAMES[temp], TEMP_NAMES[temp]))
         j.set_gains([-1, -1, -1]); j.set_gains([0, 0, 0])   # shows gains can be changed, and leaves plain High Bright to start from
         m = Meter('beam')
+        if fit.get('meter') and fit['meter'] != m.name:
+            raise MeterError('the diffuser correction was made with another meter (%s). Do the screen and beam readings again with this one (%s).' % (fit['meter'], m.name))
+        S['meter'] = m.name
         P = None
         for k, ap in enumerate(todo):
             _count[:] = [k, len(todo)]; here = 'aperture %d' % ap
@@ -730,15 +847,14 @@ def cmd_sweep(a):
         finally: j.close(); save(S)
     print('Next: report')
 
-def try_password(pw):
+def try_password(pw, host=None, style=None):
     """for the app: log in with this password; if the projector takes it, save it. 'saved', 'not saved' or None"""
     if SIM: return 'saved'
-    j = Jvc.__new__(Jvc); j.s = None; j.last = 0
-    style = CFG['password_style'] if CFG['password_style'] in ('hash', 'plain') else 'hash'
+    j = _jvc_at(host or JVC_HOST)
     try:
-        if not j._try(pw, style): return None
+        if not j._try(pw, style or _style()): return None
     finally: j.close()
-    return 'saved' if save_password(pw) else 'not saved'
+    return 'saved' if save_password(pw, host) else 'not saved'
 
 def cmd_password(a):
     if a.forget:
@@ -813,7 +929,7 @@ def cmd_report(a):
         C = S['fit']
         fit = ('<table><tr><th>Color</th><th>Screen x, y</th><th>Diffuser x, y</th><th>Shift</th></tr>' +
                ''.join('<tr><td>%s</td><td>%.4f, %.4f</td><td>%.4f, %.4f</td><td>%.2f</td></tr>' % (r['color'].capitalize(), *r['screen_xy'], *r['beam_xy'], r['diffuser_shift_dE']) for r in C['check']) +
-               '</table><p class="f">Aperture 0, High Bright, the same CCSS on both. Shift is dE ITP with brightness matched; the correction takes it to zero. Baselines %.0f min apart.</p>' % C['minutes_between_baselines'])
+               '</table><p class="f">Aperture 0, High Bright, the same meter and correction file on both. Shift is dE ITP with brightness matched; the correction takes it to zero. Baselines %.0f min apart.</p>' % C['minutes_between_baselines'])
     else: fit = '<p class="f">Correction from %s.</p>' % load_matrix(S)[1]
     leg = lambda items: '<div class="leg">' + ''.join(f'<span><b class="k" style="background:{c}"></b>{n}</span>' for c, n in items) + '</div>'
     css = f'''*{{box-sizing:border-box}}body{{margin:0;background:{BG};color:{INK};font-family:"Segoe UI",sans-serif;padding:48px 60px;width:1600px}}h1{{font-size:44px;margin:0 0 8px;font-weight:700}}p{{margin:0;color:{SUB};font-size:20px;line-height:1.45}}h2{{font-size:25px;margin:34px 0 4px;font-weight:600}}.leg{{display:flex;gap:30px;margin:10px 0 8px;font-size:18px;color:{INK}}}.leg span{{display:flex;align-items:center;gap:10px}}b.k{{width:26px;height:6px;border-radius:3px;display:inline-block}}.r{{display:flex;justify-content:space-between}}svg{{display:block;font-family:"Segoe UI",sans-serif}}table{{border-collapse:collapse;font-size:17px;margin-top:8px;font-variant-numeric:tabular-nums}}td,th{{padding:8px 14px;text-align:right;color:{SUB};font-weight:400;border-bottom:1px solid {GR}}}td:first-child,th:first-child{{text-align:left;color:{INK}}}.f{{font-size:16px;margin-top:10px}}'''
@@ -821,7 +937,7 @@ def cmd_report(a):
     when = (' Measured %d to %d minutes after LD Power was last changed.' % (min(mins), max(mins))) if min(mins) != max(mins) else ' Measured %d minutes after LD Power was last changed.' % mins[0]
     temp = TEMP_NAMES.get(F[str(aps[0])]['temp'], '')
     html = f'''<meta charset="utf-8"><style>{css}</style><h1>JVC {S.get('model', '')} at every lens aperture</h1>
-<p>LD Power 100, gains changed in {temp} from High Bright, white calibrated to {target_name(F[str(aps[0])].get('target', D65))} with Gain red, green and blue at each aperture. 10% window, i1 Display Pro in the beam with its diffuser, CCSS {S['ccss']} plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
+<p>LD Power 100, gains changed in {temp} from High Bright, white calibrated to {target_name(F[str(aps[0])].get('target', D65))} with Gain red, green and blue at each aperture. 10% window, {S.get('meter', 'meter')} in the beam with its diffuser, {'no correction file' if S['ccss'] == 'none' else 'CCSS ' + S['ccss']} plus a diffuser correction made against the screen.{when}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
 <h2>Contrast, full white window against full black</h2>{con}
 <div class="r"><div><h2>Light, % of aperture 0</h2>{light}</div>
 <div><h2>Gains that give {target_name(F[str(aps[0])].get('target', D65))}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>

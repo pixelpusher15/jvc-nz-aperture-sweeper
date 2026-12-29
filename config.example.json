@@ -6,5 +6,6 @@
   "spotread": "",
   "model_name": "",
   "aperture_min": -15,
-  "password_style": "hash"
+  "password_style": "hash",
+  "meter": ""
 }

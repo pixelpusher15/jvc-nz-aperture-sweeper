@@ -16,7 +16,21 @@ your projector reports; please open an issue with the result if it is not an NZ5
 
 ## The app
 
-Double-click `app.pyw` (or a shortcut to it). Enter when LD Power was set to 100, then three steps:
+**First start.** You need Windows, [Python 3](https://www.python.org/downloads/), a PGenerator and a
+colorimeter such as the i1 Display Pro. Download this folder and double-click `Start Aperture Sweeper`
+(or `app.pyw`). The app gets the Python packages it needs with one click, then opens its setup window:
+
+| Line | What the app does |
+|---|---|
+| Projector | *Find it* looks on your home network. Network control must be on in the projector's menu |
+| Pattern generator | *Find it* looks for the PGenerator |
+| ArgyllCMS | The free program that reads the meter. Found by itself on the PATH, with JVC's AutoCal, or unzipped in Downloads, for example; otherwise a button opens its download page |
+| Meter | Found by itself when plugged in. With several, you choose |
+| Correction file | A CCSS file, which teaches the meter your projector's light. *Choose* lists the ones on this computer, those for your model first. You can go without, but colors will then be off |
+
+Each line turns green when it is ready. *Settings* opens the same window later.
+
+**Measuring.** Enter when LD Power was set to 100, then three steps:
 
 1. **Meter on the screen**: press Measure.
 2. **Meter in the beam**, diffuser on: press Measure. The diffuser correction is made from these two.
@@ -37,10 +51,8 @@ correction exists, a later run can go straight to step 3; steps 1 and 2 make a f
 The right side shows the results as they come in: contrast at the open and closed aperture, a
 contrast chart, and a table of every aperture's gains, white error, contrast and light.
 
-- **Settings** (top right): the projector's and PGenerator's addresses and your CCSS file. Saved to
-  `config.json`. They open by themselves the first time.
 - **Password:** if the projector has a network password, the app asks for it in a small box the first
-  time it needs it (or use *Set password…* in Settings). Once the projector accepts it, it is kept in
+  time it needs it, or in the setup window. Once the projector accepts it, it is kept in
   your system's password store and you are not asked again.
 - **Stop** ends a step at once and puts the projector back as it was found. Closing the window does the
   same. If that isn't possible (the projector lost its network, the computer crashed), the app offers to
@@ -58,8 +70,9 @@ The app runs `sweeper.py` for each step, so everything below also works from a c
 |---|---|
 | `projector` | The projector's network address. Network control must be on in its menu |
 | `pgenerator` | The PGenerator's address |
-| `ccss` | Path to the CCSS file for your model and meter |
-| `spotread` | Path to ArgyllCMS's `spotread`. Empty: the one on your PATH, else the one that comes with JVC's AutoCal |
+| `ccss` | Path to the CCSS file for your model, or `none` |
+| `meter` | The meter's name as Argyll lists it. Empty: the first one |
+| `spotread` | Path to ArgyllCMS's `spotread`. Empty: found by itself |
 | `model_name` | Name for reports, if the tool doesn't know your model code (it shows a note if so) |
 | `aperture_min` | The lowest aperture, -15 on the models known so far |
 | `password_style` | `hash` (the default) for newer models such as the NZ500 and NZ700; `plain` for the 2021 models such as the NZ7, NZ8 and NZ9, whose password login is a menu setting that sends it unscrambled. If one is refused, try the other |
@@ -161,4 +174,5 @@ is installed; `report.html` opens in any browser.
 Sessions are saved in `sessions/<name>/` next to the script (git leaves that folder out): every raw
 reading, with its time, aperture, color temperature and gains, is in `session.json`. The latest
 correction is also kept as `sessions/diffuser_correction.json`; a later sweep in a new session uses it
-if that session has no baselines of its own. The `sessions` setting puts them somewhere else.
+if that session has no baselines of its own. It belongs to the correction file and meter it was made
+with: with another of either, the baselines have to be done again. The `sessions` setting puts them somewhere else.

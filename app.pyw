@@ -3,12 +3,44 @@
 The window runs sweeper.py for each step and shows its progress. Settings go to config.json; the
 projector's password goes to the system password store (Windows Credential Manager), never to a file.
 """
-import ctypes, datetime as dt, importlib, json, math, os, queue, subprocess, sys, threading, time
+import ctypes, datetime as dt, importlib, importlib.util, json, math, os, queue, subprocess, sys, threading, time, webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, font as tkfont
-from PIL import Image, ImageDraw, ImageTk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def missing_packages():
+    return [p for m, p in (('numpy', 'numpy'), ('keyring', 'keyring'), ('PIL', 'pillow')) if importlib.util.find_spec(m) is None]
+
+def get_packages(names):
+    """the very first launch: three free Python packages are needed; get them with one click. True when they are in"""
+    w = tk.Tk(); w.title('JVC NZ Aperture Sweeper'); w.configure(bg='#161b22', padx=34, pady=28); w.resizable(False, False)
+    L = lambda t, size, col, bold='normal', pad=0: (lambda l: (l.pack(anchor='w', pady=(pad, 0)), l)[1])(tk.Label(w, text=t, bg='#161b22', fg=col, font=('Segoe UI', size, bold), wraplength=430, justify='left'))
+    L('One thing before the first start', 15, '#f4f6f9', 'bold')
+    msg = L('The app needs %d free Python packages: %s. This gets them from the internet, once. It takes about a minute.' % (len(names), ', '.join(names)), 10, '#a3acb9', pad=8)
+    b = tk.Button(w, text='Get them and start', bg='#3987e5', fg='white', activebackground='#4d97ef', activeforeground='white', disabledforeground='#a3acb9',
+                  relief='flat', bd=0, padx=18, pady=8, font=('Segoe UI', 10, 'bold'), cursor='hand2'); b.pack(anchor='w', pady=(20, 0))
+    res = {}
+    def work():
+        r = subprocess.run([sys.executable.replace('pythonw.exe', 'python.exe'), '-m', 'pip', 'install', '--disable-pip-version-check', '-r', os.path.join(HERE, 'requirements.txt')],
+                           capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        res['r'] = r
+    def poll():
+        if 'r' not in res: w.after(150, poll); return
+        importlib.invalidate_caches(); r = res.pop('r')
+        if not missing_packages(): res['ok'] = True; w.destroy(); return
+        msg.configure(text='That did not work. Is this computer online?\n\n' + ((r.stderr or r.stdout).strip().splitlines() or ['No reason given.'])[-1][:300], fg='#eb6263')
+        b.configure(state='normal', text='Try again')
+    def go():
+        b.configure(state='disabled', text='Getting them…'); threading.Thread(target=work, daemon=True).start(); poll()
+    b.configure(command=go); w.go = go
+    w.update_idletasks(); w.geometry('+%d+%d' % ((w.winfo_screenwidth() - w.winfo_reqwidth()) // 2, w.winfo_screenheight() // 3)); w.mainloop()
+    return bool(res.get('ok'))
+
+if missing_packages() and not get_packages(missing_packages()): sys.exit()
+from PIL import Image, ImageDraw, ImageTk  # noqa: E402
+
 sys.path.insert(0, HERE)
 import sweeper  # noqa: E402
 
@@ -90,6 +122,7 @@ def small_img(state, angle=0, size=16):
             d.arc((2 * k, 2 * k, s - 2 * k, s - 2 * k), angle, angle + 100, fill=_rgb(ACCENT), width=2 * k)
         elif state == 'done':
             d.line([(s * .22, s * .52), (s * .42, s * .72), (s * .8, s * .3)], fill=_rgb(GREEN), width=int(2.2 * k), joint='curve')
+        elif state == 'todo': d.ellipse((2.5 * k, 2.5 * k, s - 2.5 * k, s - 2.5 * k), outline=_rgb(ACCENT), width=int(1.6 * k))
         elif state == 'fail':
             d.line([(s * .28, s * .28), (s * .72, s * .72)], fill=_rgb(RED), width=2 * k); d.line([(s * .72, s * .28), (s * .28, s * .72)], fill=_rgb(RED), width=2 * k)
         else: d.ellipse((s * .38, s * .38, s * .62, s * .62), fill=_rgb(LINE))
@@ -328,6 +361,200 @@ class Step:
             elif it['state'] == 'active': self.mark(it, 'fail')
 
 
+class Setup:
+    """everything needed before measuring, on one page; each line looks for itself and turns green when it is ready"""
+    ROWS = (('projector', 'Projector'), ('pgen', 'Pattern generator'), ('argyll', 'ArgyllCMS'), ('meter', 'Meter'), ('ccss', 'Correction file'))
+
+    def __init__(self, app, first):
+        self.app, self.gen, self.state, self.angle, self.jobs = app, {}, {}, 0, {}
+        c = read_config()
+        self.v_proj, self.v_pgen = tk.StringVar(value=c.get('projector', '')), tk.StringVar(value=c.get('pgenerator', ''))
+        self.spotread, self.ccss = c.get('spotread', ''), c.get('ccss', ''); self.meters = []; self.v_meter = tk.StringVar(value=c.get('meter', '')); self.model = ''
+        d, f = app._dlg('Welcome. Let\'s get set up' if first else 'Settings'); self.d = d
+        lab(f, 'Each line turns green when it is ready. The app finds what it can by itself.', 'Card.Hint.TLabel').pack(anchor='w', pady=(3, 6))
+        self.rows = {}
+        for key, title in self.ROWS:
+            r = tk.Frame(f, bg=CARD); r.pack(fill='x', pady=(12, 0))
+            ic = tk.Canvas(r, width=16, height=16, bg=CARD, highlightthickness=0); ic.pack(side='left', anchor='n', pady=9)
+            lab(r, title, 'Card.TLabel', font=(F, 10, 'bold'), width=17).pack(side='left', anchor='n', padx=(10, 0), pady=7)
+            body = tk.Frame(r, bg=CARD); body.pack(side='left', fill='x', expand=True)
+            top = tk.Frame(body, bg=CARD); top.pack(fill='x')
+            st = lab(body, '', 'Card.Dim.TLabel', wraplength=430, justify='left'); st.pack(anchor='w', pady=(3, 0))
+            self.rows[key] = dict(icon=ic, top=top, status=st)
+        t = self.rows['projector']['top']
+        RoundEntry(t, self.v_proj, width=200).pack(side='left')
+        self.b_find = RoundButton(t, 'Find it', lambda: self.find('projector')); self.b_find.pack(side='left', padx=8)
+        self.b_pw = RoundButton(t, 'Enter password…', lambda: app.ask_password(then=lambda: self.look('projector'), host=self.v_proj.get().strip()))
+        t = self.rows['pgen']['top']
+        RoundEntry(t, self.v_pgen, width=200).pack(side='left')
+        self.b_findp = RoundButton(t, 'Find it', lambda: self.find('pgen')); self.b_findp.pack(side='left', padx=8)
+        t = self.rows['argyll']['top']
+        self.l_argyll = lab(t, ''); self.l_argyll.pack(side='left', pady=7)
+        self.b_get = RoundButton(t, 'Download page', lambda: webbrowser.open(sweeper.ARGYLL_URL), kind='primary')
+        self.b_browse = RoundButton(t, 'Browse…', self.browse_argyll); self.b_browse.pack(side='right')
+        self.l_meter = lab(self.rows['meter']['top'], ''); self.l_meter.pack(anchor='w', pady=7)
+        t = self.rows['ccss']['top']
+        self.l_ccss = lab(t, '', wraplength=320, justify='left'); self.l_ccss.pack(side='left', pady=7)
+        RoundButton(t, 'Choose…', self.choose_ccss).pack(side='right')
+        bb = tk.Frame(f, bg=CARD); bb.pack(fill='x', pady=(24, 0))
+        self.b_save = RoundButton(bb, 'Save', self.save, kind='primary'); self.b_save.pack(side='right')
+        RoundButton(bb, 'Later' if first else 'Cancel', d.destroy).pack(side='right', padx=8)
+        d.bind('<Escape>', lambda *_: d.destroy())
+        self.v_proj.trace_add('write', lambda *_: self.soon('projector')); self.v_pgen.trace_add('write', lambda *_: self.soon('pgen'))
+        for key, _ in self.ROWS: self.mark(key, 'pending', '')
+        for key in ('projector', 'pgen', 'argyll'): self.look(key)
+        self.show_ccss(); self.spin(); d.after(3000, self.watch)
+        app.place_over(d); dark_title(d); d.grab_set()
+
+    # -------- status
+    def mark(self, key, state, text=None):
+        self.state[key] = state; r = self.rows[key]
+        r['icon'].delete('all'); r['icon'].create_image(0, 0, image=small_img({'active': 'spin', 'todo': 'todo'}.get(state, state), self.angle), anchor='nw')     # todo: not done yet, nothing wrong
+        if text is not None: r['status'].configure(text=text, foreground={'done': GREEN, 'fail': AMBER, 'todo': SUB}.get(state, DIM))
+        missing = [n for n, _ in self.ROWS if self.state.get(n) != 'done']
+        self.b_save.configure(text='Save' if missing else 'Save, all set')
+    def spin(self):
+        if not self.d.winfo_exists(): return
+        self.angle = (self.angle + 30) % 360
+        for k, s in self.state.items():
+            if s == 'active': c = self.rows[k]['icon']; c.delete('all'); c.create_image(0, 0, image=small_img('spin', self.angle), anchor='nw')
+        self.d.after(80, self.spin)
+    def soon(self, key):
+        """look again once typing stops"""
+        if self.jobs.get(key): self.d.after_cancel(self.jobs[key])
+        self.gen[key] = self.gen.get(key, 0) + 1; self.mark(key, 'pending', ''); self.jobs[key] = self.d.after(900, lambda: self.look(key))
+    def back(self, key, work, done):
+        """work in the background; its answer counts only if nothing newer was asked and the window is still open"""
+        g = self.gen[key] = self.gen.get(key, 0) + 1
+        def go():
+            try: r = work()
+            except Exception as e: r = e
+            self.app.q.put(('call', lambda: done(r) if self.d.winfo_exists() and self.gen[key] == g else None))
+        threading.Thread(target=go, daemon=True).start()
+    def watch(self):
+        """plugging the meter in or unzipping Argyll is noticed without a click"""
+        if not self.d.winfo_exists(): return
+        if 'todo' in (self.state.get('argyll'), self.state.get('meter')): self.look('argyll', quiet=True)
+        self.d.after(3000, self.watch)
+
+    def look(self, key, quiet=False):
+        self.jobs[key] = None
+        if key == 'projector':
+            h = self.v_proj.get().strip(); self.b_pw.pack_forget()
+            if not h: self.mark(key, 'todo', 'Turn on network control in the projector\'s menu, then press Find it, or type its address from that menu.'); return
+            self.mark(key, 'active', 'Looking for it… (up to 10 seconds)'); self.back(key, lambda: sweeper.probe_projector(h), self.got_projector)
+        elif key == 'pgen':
+            h = self.v_pgen.get().strip()
+            if not h: self.mark(key, 'todo', 'The PGenerator that puts up the test patterns. Press Find it, or type its address.'); return
+            self.mark(key, 'active', 'Looking for it…')
+            self.back(key, lambda: sweeper.probe_pgen(h), lambda ok: self.mark(key, 'done' if ok is True else 'fail', 'Answering. Put the receiver on its input when you measure.' if ok is True else
+                                                                               'Not answering. Is it switched on?'))
+        else:
+            if not quiet: self.mark('argyll', 'active', 'Looking for it…')
+            path = os.path.expandvars(self.spotread)
+            def work():
+                p = path if path and os.path.exists(path) else sweeper.find_spotread()
+                return (p,) + sweeper.argyll_info(p)
+            self.back('argyll', work, self.got_argyll)
+
+    def got_projector(self, r):
+        state, text = r if isinstance(r, tuple) else ('none', str(r))
+        if state == 'password': self.b_pw.pack(side='left')
+        if state == 'ok':
+            self.model = text; self.suggest_ccss()
+        self.mark('projector', 'done' if state == 'ok' else 'fail', '%s, connected' % text if state == 'ok' else text)
+
+    def got_argyll(self, r):
+        path, ver, self.meters = r if isinstance(r, tuple) else ('', None, [])
+        if not ver and sweeper.SIM: path, ver = 'simulated', '-'
+        if ver:
+            self.found_spotread = path; self.b_get.pack_forget()
+            self.l_argyll.configure(text='Version %s' % ver)
+            self.mark('argyll', 'done', 'Reads the meter. %s' % ('The copy that comes with JVC\'s AutoCal.' if 'JVCKENWOOD' in path.upper() else path))
+        else:
+            self.found_spotread = ''; self.l_argyll.configure(text='Not found'); self.b_get.pack(side='right', padx=(8, 0), before=self.b_browse)
+            self.mark('argyll', 'todo', 'The free program that reads the meter. Get it from its download page and unzip it, in Downloads for example. It is then found by itself.')
+        self.show_meters(bool(ver))
+
+    def show_meters(self, argyll):
+        t = self.rows['meter']['top']; names = [m['name'] for m in self.meters]
+        for w in t.winfo_children()[1:]: w.destroy()
+        if not argyll: self.l_meter.configure(text='—'); self.mark('meter', 'pending', 'Needs ArgyllCMS first.'); return
+        if not names: self.l_meter.configure(text='None connected'); self.mark('meter', 'todo', 'Plug it in to USB, and close AutoCal, HCFR and DisplayCAL. It is then found by itself.'); return
+        if len(names) == 1:
+            self.v_meter.set(''); self.l_meter.configure(text=names[0]); self.mark('meter', 'done', 'Connected'); return
+        if self.v_meter.get() not in names: self.v_meter.set(names[0])
+        self.l_meter.configure(text='%d connected. Use:' % len(names))
+        for n in names: Segmented(t, [n], self.v_meter).pack(anchor='w', pady=(0, 4))
+        self.mark('meter', 'done', 'Both readings of a correction need the same one.')
+
+    def find(self, key):
+        what, var, btn = ('projector', self.v_proj, self.b_find) if key == 'projector' else ('pgenerator', self.v_pgen, self.b_findp)
+        btn.configure(state='disabled'); self.mark(key, 'active', 'Looking on your home network…')
+        def done(r):
+            btn.configure(state='normal')
+            if not isinstance(r, list) or not r:
+                self.mark(key, 'fail', 'Nothing found. ' + ('Is network control on in the projector\'s menu? Its address is shown there too.' if key == 'projector' else 'Is the PGenerator on, and on the same network?')); return
+            if len(r) == 1 or var.get().strip() in r: var.set(var.get().strip() if var.get().strip() in r else r[0]); return
+            i = self.pick('Which one?', 'More than one device answered.', [(h, '') for h in r], ('Address', ''))
+            if i is not None: var.set(r[i])
+            else: self.mark(key, 'fail', 'Several answered: %s.' % ', '.join(r[:5]))
+        self.back(key, lambda: sweeper.find_on_network(what), done)
+
+    def browse_argyll(self):
+        f = filedialog.askopenfilename(parent=self.d, title='Argyll\'s spotread program (in its bin folder)', filetypes=[('spotread', 'spotread*'), ('All files', '*.*')])
+        if f: self.spotread = os.path.normpath(f); self.look('argyll')
+
+    # -------- correction file
+    def suggest_ccss(self):
+        """the only file here for this very model: use it, unless one was chosen"""
+        if self.ccss: return
+        m = [c for c in sweeper.list_ccss(getattr(self, 'found_spotread', ''), self.model) if c['match']]
+        if len(m) == 1: self.ccss = m[0]['path']; self.show_ccss('Chosen for your %s, the only one here for it.' % self.model)
+        elif m: self.show_ccss()
+    def show_ccss(self, note=''):
+        c = self.ccss; p = os.path.expandvars(c)
+        if c.lower() == 'none': self.l_ccss.configure(text='None'); self.mark('ccss', 'done', 'Colors will be off: a laser projector\'s light differs from what the meter expects. Contrast is fine.')
+        elif c and os.path.exists(p): self.l_ccss.configure(text=os.path.splitext(os.path.basename(p))[0]); self.mark('ccss', 'done', note or 'Teaches the meter your projector\'s light.')
+        elif c: self.l_ccss.configure(text='Not found'); self.mark('ccss', 'fail', 'The file is gone: %s' % p)
+        else: self.l_ccss.configure(text='Not chosen'); self.mark('ccss', 'todo', 'Teaches the meter your projector\'s light. Choose lists the ones on this computer, yours first.')
+    def choose_ccss(self):
+        L = sweeper.list_ccss(getattr(self, 'found_spotread', ''), self.model); cur = os.path.normpath(os.path.expandvars(self.ccss)) if self.ccss else ''
+        rows = [(c['name'], ('For your projector. ' if c['match'] else '') + c['about']) for c in L]
+        r = self.pick('Correction file', 'It has to match your projector and how it is set: the laser level, and the filter on models that have one.' if L else
+                      'None on this computer yet. Browse to one, or go without.', rows, ('File', 'Made for'), next((i for i, c in enumerate(L) if c['path'] == cur), 0 if L and L[0]['match'] else None),
+                      (('Browse…', 'browse'), ('No correction', 'none')))
+        if r == 'browse':
+            f = filedialog.askopenfilename(parent=self.d, title='Correction file for your projector', filetypes=[('CCSS', '*.ccss')]); self.ccss = os.path.normpath(f) if f else self.ccss
+        elif r == 'none': self.ccss = 'none'
+        elif r is not None: self.ccss = L[r]['path']
+        self.show_ccss()
+
+    def pick(self, title, text, rows, heads, sel=None, extra=()):
+        """choose from a list: the row number, one of the extra buttons' values, or None"""
+        d, f = self.app._dlg(title); res = {'v': None}
+        lab(f, text, 'Card.Hint.TLabel', wraplength=640, justify='left').pack(anchor='w', pady=(4, 12))
+        tv = ttk.Treeview(f, columns=('a', 'b'), show='headings', height=min(12, max(3, len(rows))), selectmode='browse')
+        for c, h, w in zip(('a', 'b'), heads, (330, 340)): tv.heading(c, text=h.upper(), anchor='w'); tv.column(c, width=w, anchor='w')
+        for i, r in enumerate(rows): tv.insert('', 'end', iid=str(i), values=r)
+        tv.pack(fill='x')
+        if sel is not None: tv.selection_set(str(sel)); tv.see(str(sel))
+        def use(*_):
+            if tv.selection(): res['v'] = int(tv.selection()[0]); d.destroy()
+        bb = tk.Frame(f, bg=CARD); bb.pack(fill='x', pady=(18, 0))
+        for t, v in extra: RoundButton(bb, t, lambda v=v: (res.update(v=v), d.destroy())).pack(side='left', padx=(0, 8))
+        d.use = use
+        RoundButton(bb, 'Use it', use, kind='primary').pack(side='right'); RoundButton(bb, 'Cancel', d.destroy).pack(side='right', padx=8)
+        tv.bind('<Double-1>', use); d.bind('<Return>', use); d.bind('<Escape>', lambda *_: d.destroy())
+        self.app.place_over(d); dark_title(d); d.grab_set(); self.app.wait_window(d)
+        return res['v']
+
+    def save(self):
+        self.app.write_config(projector=self.v_proj.get().strip(), pgenerator=self.v_pgen.get().strip(), ccss=self.ccss, meter=self.v_meter.get(), spotread=self.spotread)
+        self.d.destroy(); self.app.say('Settings saved.', 'ok'); self.app.proj = None; self.app.refresh()
+        if not self.app.setup_missing(): self.app.after(300, lambda: self.app.check(quiet=True))
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -341,14 +568,13 @@ class App(tk.Tk):
         self.build(); dark_title(self); self.after(60, lambda: dark_title(self))
         self.load_settings(); self.refresh()
         self.after(100, self.pump); self.after(1000, self.tick); self.after(80, self.spin)
-        if not read_config().get('projector') and not sweeper.SIM: self.after(400, self.open_settings)
+        if self.setup_missing(): self.after(400, lambda: self.open_settings(first=True))
         else: self.after(500, lambda: self.check(quiet=True))
         self.protocol('WM_DELETE_WINDOW', self.on_close)
 
     # ------------------------------------------------------------ layout
     def build(self):
         root = tk.Frame(self, bg=BG, padx=22, pady=18); root.pack(fill='both', expand=True)
-        self.v_proj, self.v_pgen, self.v_ccss = tk.StringVar(), tk.StringVar(), tk.StringVar(); self.l_pw = None
 
         head = tk.Frame(root, bg=BG); head.pack(fill='x', pady=(0, 16))
         t = tk.Frame(head, bg=BG); t.pack(side='left')
@@ -358,7 +584,7 @@ class App(tk.Tk):
         self.pill.pack(side='right')
         self.b_stop = RoundButton(head, 'Stop', self.stop, kind='danger', bg=BG, icon='stop'); self.b_stop.pack(side='right', padx=(0, 10))
         self.b_restore = RoundButton(head, 'Restore settings', self.do_restore, bg=BG); self.b_restore.pack(side='right', padx=(0, 8))
-        RoundButton(head, 'Settings', self.open_settings, bg=BG, icon='gear').pack(side='right', padx=(0, 8))
+        self.b_settings = RoundButton(head, 'Settings', self.open_settings, bg=BG, icon='gear'); self.b_settings.pack(side='right', padx=(0, 8))
         self.b_open = RoundButton(head, 'Open report', self.open_report, bg=BG); self.b_open.pack(side='right', padx=(0, 8))
 
         body = tk.Frame(root, bg=BG); body.pack(fill='both', expand=True)
@@ -449,7 +675,9 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ dialogs (dark, in place of the system's white ones)
     def _dlg(self, title, color=ACCENT):
-        d = tk.Toplevel(self); d.title(title); d.configure(bg=CARD); d.transient(self); d.resizable(False, False)
+        under = self.grab_current(); under = under.winfo_toplevel() if under else None
+        d = tk.Toplevel(self); d.title(title); d.configure(bg=CARD); d.transient(under or self); d.resizable(False, False)
+        d.bind('<Destroy>', lambda e: under.grab_set() if e.widget is d and under and under.winfo_exists() else None)
         f = tk.Frame(d, bg=CARD, padx=24, pady=22); f.pack(fill='both', expand=True)
         strip = tk.Canvas(f, width=56, height=4, bg=CARD, highlightthickness=0); strip.pack(anchor='w', pady=(0, 14))
         strip.create_image(0, 0, image=rimg(56, 4, 2, color), anchor='nw')
@@ -474,75 +702,54 @@ class App(tk.Tk):
     # ------------------------------------------------------------ settings and password
     def load_settings(self):
         c = read_config()
-        self.v_proj.set(c.get('projector', '')); self.v_pgen.set(c.get('pgenerator', '')); self.v_ccss.set(c.get('ccss', ''))
         if c.get('gain_mode') in MODES: self.v_mode.set(c['gain_mode'])
-        self.show_pw()
 
-    def save_settings(self, quiet=False):
-        c = read_config()
-        c.update(projector=self.v_proj.get().strip(), pgenerator=self.v_pgen.get().strip(), ccss=self.v_ccss.get().strip(), gain_mode=self.v_mode.get())
+    def write_config(self, **kw):
+        c = read_config(); c.update(kw)
         with open(CONFIG, 'w', encoding='utf8') as f: json.dump(c, f, indent=2)
         importlib.reload(sweeper)
-        self.show_pw()
-        if not quiet: self.say('Settings saved.', 'ok')
 
-    def open_settings(self):
-        d, f = self._dlg('Settings')
-        g = tk.Frame(f, bg=CARD); g.pack(fill='x', pady=(10, 0))
-        saved = (self.v_proj.get(), self.v_pgen.get(), self.v_ccss.get())
-        rows = (('Projector address', self.v_proj, 'Network control on in the projector\'s menu'),
-                ('PGenerator address', self.v_pgen, 'The receiver must be on its input when measuring'),
-                ('CCSS file', self.v_ccss, 'The correction for your projector and meter'))
-        for r, (text, var, hint) in enumerate(rows):
-            lab(g, text).grid(row=2 * r, column=0, sticky='w', pady=(8, 0))
-            RoundEntry(g, var, width=380).grid(row=2 * r, column=1, sticky='w', pady=(8, 0), padx=(16, 0))
-            lab(g, hint, 'Card.Dim.TLabel').grid(row=2 * r + 1, column=1, sticky='w', padx=(18, 0))
-        RoundButton(g, 'Browse…', self.browse_ccss).grid(row=4, column=2, padx=(8, 0), pady=(8, 0))
-        lab(g, 'Password').grid(row=6, column=0, sticky='w', pady=(16, 0))
-        pw = tk.Frame(g, bg=CARD); pw.grid(row=6, column=1, sticky='w', padx=(16, 0), pady=(16, 0))
-        self.l_pw = lab(pw, '', 'Card.Dim.TLabel'); self.l_pw.pack(side='left')
-        RoundButton(pw, 'Set password…', lambda: (self.save_settings(quiet=True), self.ask_password())).pack(side='left', padx=12)
-        self.show_pw()
-        bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e', pady=(24, 0))
-        def cancel():
-            for v, x in zip((self.v_proj, self.v_pgen, self.v_ccss), saved): v.set(x)
-            d.destroy()
-        RoundButton(bb, 'Cancel', cancel).pack(side='right')
-        RoundButton(bb, 'Save', lambda: (self.save_settings(), d.destroy(), self.check(quiet=True)), kind='primary').pack(side='right', padx=8)
-        d.bind('<Escape>', lambda *_: cancel()); d.protocol('WM_DELETE_WINDOW', cancel)
-        self.place_over(d); dark_title(d); d.grab_set()
-        return d
+    def setup_missing(self):
+        """what still has to be set up before anything can be measured"""
+        if sweeper.SIM: return []
+        return [n for n, ok in (('the projector', sweeper.JVC_HOST), ('the pattern generator', sweeper.PGEN_HOST), ('ArgyllCMS', sweeper.SPOTREAD and os.path.exists(sweeper.SPOTREAD)),
+                                ('the correction file', sweeper.NO_CCSS or (sweeper.CCSS and os.path.exists(sweeper.CCSS)))) if not ok]
 
-    def browse_ccss(self):
-        f = filedialog.askopenfilename(title='CCSS file for your projector', filetypes=[('CCSS', '*.ccss'), ('All files', '*.*')])
-        if f: self.v_ccss.set(f)
+    def set_up(self):
+        """True if ready to measure; otherwise opens the setup window"""
+        if not self.setup_missing(): return True
+        self.open_settings(); return False
 
-    def show_pw(self):
-        ok = bool(sweeper.saved_password())
-        if self.l_pw and self.l_pw.winfo_exists(): self.l_pw.configure(text='● password saved' if ok else '○ no password saved', foreground=GREEN if ok else DIM)
+    def open_settings(self, first=False):
+        self.setup = Setup(self, first or bool(self.setup_missing())); return self.setup.d
 
-    def ask_password(self, then=None):
-        self.save_settings(quiet=True)
-        if not sweeper.JVC_HOST: self.dialog('Projector password', 'Enter the projector\'s address in Settings first.'); return
+    def ask_password(self, then=None, host=None):
+        host = host or sweeper.JVC_HOST
         d, f = self._dlg('Projector password')
-        lab(f, 'The network password for the projector at %s' % sweeper.JVC_HOST, 'Card.Hint.TLabel').pack(anchor='w', pady=(2, 0))
-        v = tk.StringVar(); e = RoundEntry(f, v, width=380, show='•', font=(F, 11), height=38); e.pack(anchor='w', pady=12); e.entry.focus_set()
-        msg = lab(f, 'Kept in %s once the projector accepts it. Never written to a file.' % sweeper.keystore_name(), 'Card.Dim.TLabel', wraplength=380)
-        msg.pack(anchor='w')
+        lab(f, 'The network password for the projector at %s' % host, 'Card.Hint.TLabel').pack(anchor='w', pady=(2, 0))
+        v = tk.StringVar(); e = RoundEntry(f, v, width=400, show='•', font=(F, 11), height=38); e.pack(anchor='w', pady=(12, 10)); e.entry.focus_set()
+        kinds = {'NZ500, NZ700 or newer': 'hash', 'NZ7, NZ8 or NZ9': 'plain'}
+        k = tk.StringVar(value=next(n for n, x in kinds.items() if x == sweeper._style())); Segmented(f, list(kinds), k).pack(anchor='w', pady=(0, 10))
+        about = 'Kept in %s once the projector accepts it. Never written to a file.' % sweeper.keystore_name()
+        msg = lab(f, about, 'Card.Dim.TLabel', wraplength=400, justify='left'); msg.pack(anchor='w')
+        plain = 'These models take the password unscrambled over your home network, and only with that login switched on in their menu.'
+        k.trace_add('write', lambda *_: msg.configure(text=plain if kinds.get(k.get()) == 'plain' else about, foreground=DIM))
         bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e', pady=(16, 0))
         def ok(*_):
-            pw = v.get()
+            pw, style = v.get(), kinds[k.get()]
             if not pw: return
             msg.configure(text='Checking with the projector…', foreground=SUB); d.update()
             def work():
-                try: r = sweeper.try_password(pw)
+                try: r = sweeper.try_password(pw, host, style)
                 except Exception as ex: r = ex
-                self.q.put(('call', lambda: done(r)))
+                self.q.put(('call', lambda: done(r, style)))
             threading.Thread(target=work, daemon=True).start()
-        def done(r):
+        def done(r, style):
+            if not d.winfo_exists(): return
             if isinstance(r, Exception): msg.configure(text=str(r), foreground=RED); return
             if r is None: msg.configure(text='The projector refused that password.', foreground=RED); v.set(''); return
-            d.destroy(); self.show_pw()
+            d.destroy()
+            if style != sweeper._style(): self.write_config(password_style=style)
             self.say('Password accepted by the projector%s.' % (' and saved in ' + sweeper.keystore_name() if r == 'saved' else ' (no password store here: not saved)'), 'ok')
             if then: then()
         RoundButton(bb, 'Cancel', d.destroy).pack(side='right')
@@ -563,7 +770,7 @@ class App(tk.Tk):
             if self.quiet and not quiet:                        # a background check is running: go right after it
                 self.pending = lambda: self.run(args, done, retry, step, quiet)
             return
-        self.save_settings(quiet=True)
+        if read_config().get('gain_mode') != self.v_mode.get(): self.write_config(gain_mode=self.v_mode.get())
         self.quiet = quiet; self.busy = True; self.stopped = False
         if step and self.shown != step:                         # this step's own list of what it does
             for n, s in self.steps.items(): s.show_subs(n == step)
@@ -698,7 +905,7 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ the steps
     def check(self, quiet=False):
-        if self.busy: return
+        if self.busy or not self.set_up(): return
         def done():
             info = [l.strip() for l in self.out if l.startswith('  ')]
             warn = [l.split('WARNING: ', 1)[1] for l in info if 'WARNING' in l]
@@ -729,15 +936,16 @@ class App(tk.Tk):
         return self.warm_ok() and self.dialog('Place the meter', text, ('Cancel', 'Measure'))
 
     def do_screen(self):
-        if not self.since_ok() or not self.place('Put the meter on its stand facing the screen, aimed at the middle of the white window.'): return
+        if not self.set_up() or not self.since_ok() or not self.place('Put the meter on its stand facing the screen, aimed at the middle of the white window.'): return
         self.chain(self.session_cmds(lambda S: not S or S.get('sweep')) + [['baseline', '--pos', 'screen']], step=1)
 
     def do_beam(self):
-        if not self.since_ok() or not self.place('Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and '
+        if not self.set_up() or not self.since_ok() or not self.place('Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and '
                                                  'not right at the lens.\n\nLeave it there until the sweep is finished.'): return
         self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam'], ['fit']], step=2)
 
     def do_sweep(self):
+        if not self.set_up(): return
         try:
             x, y = float(self.v_x.get()), float(self.v_y.get()); assert 0.2 < x < 0.5 and 0.2 < y < 0.5
         except (ValueError, AssertionError):
@@ -765,7 +973,8 @@ class App(tk.Tk):
     def session(self):
         try:
             with open(os.path.join(sweeper.SESS_DIR, 'current.txt')) as f: name = f.read().strip()
-            with open(os.path.join(sweeper.SESS_DIR, name, 'session.json'), encoding='utf8') as f: return json.load(f)
+            with open(os.path.join(sweeper.SESS_DIR, name, 'session.json'), encoding='utf8') as f: S = json.load(f)
+            return S if S.get('ccss') == sweeper.ccss_name() else None     # made with another correction file: a new session
         except (OSError, ValueError): return None
 
     def warm_min(self, S):
@@ -784,7 +993,9 @@ class App(tk.Tk):
 
     def update_pill(self):
         m = self.warm_min({'ld100_since': self.v_since.get().strip()}); p = self.proj
-        if self.busy and not self.quiet: text, fg, bg = 'Measuring…', '#9cc5f5', ACCENT_D
+        gone = self.setup_missing()
+        if gone: text, fg, bg = 'Finish setting up', AMBER, '#3a2c17'
+        elif self.busy and not self.quiet: text, fg, bg = 'Measuring…', '#9cc5f5', ACCENT_D
         elif self.busy: text, fg, bg = 'Checking the projector…', SUB, BTN
         elif p and p[0] == 'err': text, fg, bg = 'Projector not answering · retry', RED, '#3a1d20'
         elif m is None: text, fg, bg = 'Enter the LD Power time', SUB, BTN
@@ -798,8 +1009,8 @@ class App(tk.Tk):
     def refresh(self):
         S = self.session() or {}
         has = bool(S); B = S.get('baseline', {}); F = S.get('sweep', {})
-        shared = os.path.exists(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'))
-        fitted = bool(S.get('fit')) or shared
+        shared = sweeper.shared_fit()
+        fitted = bool(S.get('fit') or shared)
         report = has and os.path.exists(os.path.join(sweeper.SESS_DIR, S['name'], 'report.png'))
         p = self.proj
         sub = {'ok': ('%s · connected' % (p or ('', ''))[1], GREEN), 'warn': ('⚠ ' + (p or ('', ''))[1], AMBER), 'err': ((p or ('', ''))[1], RED)}.get((p or [None])[0])
@@ -817,14 +1028,12 @@ class App(tk.Tk):
             btns[n].configure(state='normal' if able[n] and not busy else 'disabled', kind='primary' if n == nxt else 'secondary')
         if S.get('fit'): self.l_corr.configure(text='Uses the diffuser correction made in this session.')
         elif shared:
-            try:
-                with open(os.path.join(sweeper.SESS_DIR, 'diffuser_correction.json'), encoding='utf8') as f: made = json.load(f).get('made', '')[:16]
-            except (OSError, ValueError): made = ''
+            made = shared.get('made', '')[:16]
             self.l_corr.configure(text='Uses the saved diffuser correction from %s.' % made)
         else: self.l_corr.configure(text='Needs steps 1 and 2 first.')
         self.b_open.configure(state='normal' if report and not busy else 'disabled')
         self.b_restore.configure(state='normal' if sweeper.found_pending() and not busy else 'disabled')
-        self.b_stop.configure(state='normal' if busy else 'disabled')
+        self.b_stop.configure(state='normal' if busy else 'disabled'); self.b_settings.configure(state='disabled' if busy else 'normal')
         f0, fl = F.get('0'), F.get(str(APS[-1]))
         tile = lambda k, v, n='': (self.tiles[k][0].configure(text=v), self.tiles[k][1].configure(text=n))
         tn = sweeper.target_name(S.get('target') or sweeper.D65)
