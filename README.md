@@ -16,12 +16,14 @@ your projector reports; please open an issue with the result if it is not an NZ5
 
 ## The app
 
-Double-click `app.pyw` (or a shortcut to it). The window has your settings at the top, the seven steps
-below them with a button each, and a table that fills in as each aperture is done.
+Double-click `app.pyw` (or a shortcut to it). The window has the seven steps on the left, each with a
+button, and on the right the results as they come in: contrast at the open and closed aperture, a
+contrast chart, and a table of every aperture's gains, white error, contrast and light.
 
-- **Settings:** the projector's and PGenerator's addresses and your CCSS file. Saved to `config.json`.
+- **Settings** (top right): the projector's and PGenerator's addresses and your CCSS file. Saved to
+  `config.json`. They open by themselves the first time.
 - **Password:** if the projector has a network password, the app asks for it in a small box the first
-  time it needs it (or press *Projector password…*). Once the projector accepts it, it is kept in your
+  time it needs it (or use *Set password…* in Settings). Once the projector accepts it, it is kept in your
   system's password store and you are not asked again.
 - **Steps:** each button lights up when the step before it is done, and gets a tick when it is finished.
   The app tells you where to put the meter before each baseline, and warns if the projector hasn't had
