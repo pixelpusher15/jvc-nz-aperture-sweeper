@@ -88,7 +88,7 @@ F = 'Segoe UI'
 # what each step does on its own, in order: (key the tool reports, what it is)
 SUBS = {
     1: [('pgen', 'PGenerator to BT.2020, RGB 0-255'), ('connect', 'Connect to the projector'), ('setup', 'BT.2020, High Bright, gains and offsets 0'),
-        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings')],
+        ('aim', 'Aim the meter'), ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings')],
     2: [('pgen', 'PGenerator to BT.2020, RGB 0-255'), ('connect', 'Connect to the projector'), ('setup', 'BT.2020, High Bright, gains and offsets 0'),
         ('aim', 'Place the meter'), ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings'),
         ('fit', 'Make the diffuser correction')],
@@ -675,7 +675,7 @@ class App(tk.Tk):
         self.steps = {}
         def step(n, title, hint=None):
             self.steps[n] = Step(st, n, title, hint); return self.steps[n].row
-        r = step(1, 'Meter on the screen', 'On its stand facing the screen, aimed at the middle of the window.')
+        r = step(1, 'Meter on the screen', 'On its stand facing the screen, diffuser off.')
         self.b_screen = RoundButton(r, 'Measure', self.do_screen); self.b_screen.pack(side='left')
         r = step(2, 'Meter in the beam', 'Facing the lens with the diffuser on. Leave it there until the sweep is finished.')
         self.b_beam = RoundButton(r, 'Measure', self.do_beam); self.b_beam.pack(side='left')
@@ -882,7 +882,7 @@ class App(tk.Tk):
         if not st: return
         key, i, n, detail = (line[1:].split('|', 3) + ['', '', ''])[:4]
         keys = [k for k, _ in SUBS[st.n]]
-        if key == 'aim': st.activate(key); return self.aim_show(int(i or 0), int(n or 0), detail)
+        if key == 'aim': st.activate(key); return self.aim_show(float(i or 0), int(n or 0), detail)
         if key in keys:
             st.activate(key)
             frac = (int(i) / int(n)) if i and n else None
@@ -1054,34 +1054,28 @@ class App(tk.Tk):
 
     def mode_args(self): return ['--mode', MODES[self.v_mode.get()]] + (['--correction-ready'] if self.v_mode.get() in self.ready_modes else [])
 
-    def place(self, text, go):
-        """put the white window up to aim at, ask for the meter, then go on"""
-        def ask():
-            if self.dialog('Place the meter', text + '\n\nThe white window is up now. If you don\'t see it, put the receiver on the PGenerator\'s input.', ('Cancel', 'Measure')): go()
-            else: self.run(['window', '--off'])
-        self.run(['window'], ask)
-
     def do_screen(self):
         if not self.set_up(): return
-        self.place('Put the meter on its stand facing the screen, aimed at the middle of the white window.', lambda:
-                   self.chain(self.session_cmds(lambda S: not S or S.get('sweep')) + [['baseline', '--pos', 'screen', *self.mode_args()]], step=1))
+        self.chain(self.session_cmds(lambda S: not S or S.get('sweep')) + [['baseline', '--pos', 'screen', '--aim', *self.mode_args()]], step=1)
 
     def do_beam(self):
         if not self.set_up(): return
         self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam', '--aim', *self.mode_args()], ['fit']], step=2)
 
-    # ------------------------------------------------------------ placing the meter in the beam, by its live lux
+    # ------------------------------------------------------------ placing the meter, by live nits on the screen or live lux in the beam
     def aim_open(self):
-        d, f = self._dlg('Place the meter in the beam'); A = self.aim = dict(d=d, best=0)
-        lab(f, 'Diffuser over the sensor, facing the lens, in the middle of the white window. Move it toward the lens until the bar is in the green, then tilt it for the highest number.',
+        beam = self.running != 1
+        d, f = self._dlg('Place the meter in the beam' if beam else 'Aim the meter at the screen'); A = self.aim = dict(d=d, best=0, beam=beam, last=[])
+        lab(f, 'Diffuser over the sensor, facing the lens, in the middle of the white window. Move it toward the lens until the bar is in the green, then tilt it for the highest number.' if beam else
+            'On its stand with the diffuser off, aimed at the middle of the white window. Adjust it for the highest number, then let it settle.',
             'Card.Hint.TLabel', wraplength=520, justify='left').pack(anchor='w', pady=(8, 6))
         row = tk.Frame(f, bg=CARD); row.pack(fill='x')
         A['lux'] = lab(row, '…', font=(F, 60, 'bold')); A['lux'].pack(side='left')
-        lab(row, 'lux', 'Card.Hint.TLabel', font=(F, 20)).pack(side='left', anchor='s', padx=(10, 0), pady=(0, 16))
+        lab(row, 'lux' if beam else 'nits', 'Card.Hint.TLabel', font=(F, 20)).pack(side='left', anchor='s', padx=(10, 0), pady=(0, 16))
         A['peak'] = lab(row, '', 'Card.Hint.TLabel', justify='right'); A['peak'].pack(side='right', anchor='s', pady=(0, 18))
-        A['bar'] = tk.Canvas(f, width=540, height=46, bg=CARD, highlightthickness=0); A['bar'].pack(anchor='w', pady=(2, 8))
+        A['bar'] = tk.Canvas(f, width=540, height=46 if beam else 1, bg=CARD, highlightthickness=0); A['bar'].pack(anchor='w', pady=(2, 8))
         A['say'] = lab(f, 'Reading…', font=(F, 12, 'bold'), wraplength=540, justify='left'); A['say'].pack(anchor='w')
-        A['more'] = lab(f, 'Leave it exactly there until the sweep is finished.', 'Card.Hint.TLabel', wraplength=540, justify='left'); A['more'].pack(anchor='w', pady=(4, 16))
+        A['more'] = lab(f, 'Leave it exactly there until the sweep is finished.' if beam else 'If the white window isn\'t showing, put the receiver on the PGenerator\'s input.', 'Card.Hint.TLabel', wraplength=540, justify='left'); A['more'].pack(anchor='w', pady=(4, 16))
         bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e')
         A['go'] = RoundButton(bb, 'Measure here', lambda: self.aim_send('go'), kind='primary'); A['go'].pack(side='right', padx=(8, 0)); A['go'].configure(state='disabled')
         RoundButton(bb, 'Cancel', lambda: self.aim_send('cancel')).pack(side='right')
@@ -1093,7 +1087,8 @@ class App(tk.Tk):
         if not getattr(self, 'aim', None): self.aim_open()
         A = self.aim; lo, best, hi, full = sweeper.AIM_LOW, sweeper.AIM_BEST, 1, 1.3; p = lux / limit if limit else 0
         if state == 'bright': text, col = 'Too bright for the meter. Move it back.', RED
-        elif state == 'diffuser': text, col = 'Turn the diffuser over the sensor.', AMBER
+        elif state == 'diffuser': text, col = 'Turn the diffuser over the sensor.' if A['beam'] else 'Take the diffuser off the sensor.', AMBER
+        elif not A['beam']: text, col = self.aim_steady(A, lux)
         elif not limit: text, col = 'Get as much light on it as you can, short of too bright.', INK
         elif p > hi: text, col = 'Too much light to be accurate. Move it back a little.', RED
         elif p >= lo: text, col = 'That\'s it. Hold it there.', GREEN
@@ -1102,8 +1097,9 @@ class App(tk.Tk):
             col = AMBER
         ok = state == 'ok'
         if ok: A['best'] = max(A['best'], lux)
-        A['lux'].configure(text='{:,}'.format(lux) if ok else '—'); A['say'].configure(text=text, foreground=col)
-        A['peak'].configure(text='highest so far\n{:,}'.format(A['best']) if A['best'] else ''); A['go'].configure(state='normal' if ok else 'disabled')
+        num = lambda v: ('{:,.0f}' if A['beam'] else '{:,.1f}').format(v)
+        A['lux'].configure(text=num(lux) if ok else '—'); A['say'].configure(text=text, foreground=col)
+        A['peak'].configure(text='highest so far\n' + num(A['best']) if A['best'] else ''); A['go'].configure(state='normal' if ok else 'disabled')
         c = A['bar']; c.delete('all'); w = 540
         if limit: A['limit'] = limit
         limit = A.get('limit')
@@ -1113,6 +1109,13 @@ class App(tk.Tk):
             if n >= 14: c.create_image(0, 4, image=rimg(n, 12, 5, col if col != INK else ACCENT), anchor='nw')
             for v, t in ((lo, '{:,}'.format(round(limit * lo, -2))), (hi, '{:,}'.format(round(limit * hi, -2)))): c.create_text(w * v / full, 34, text=t.replace('.0', ''), fill=DIM, font=(F, 9))
             c.create_text(0, 34, text='0', fill=DIM, font=(F, 9), anchor='w')
+
+    def aim_steady(self, A, v):
+        """on the screen: is it at its highest, and has it stopped moving?"""
+        A['last'] = L = (A['last'] + [v])[-6:]; best = max(A['best'], v)
+        if len(L) < 6 or (max(L) - min(L)) > .006 * max(L): return 'Settling…', INK
+        if v < .985 * best: return 'Steady, but %.0f%% below the highest. Aim it a little better.' % (100 * (1 - v / best)), AMBER
+        return 'Steady. Good to measure.', GREEN
 
     def aim_send(self, word):
         try: self.proc.stdin.write(word + '\n'); self.proc.stdin.flush()

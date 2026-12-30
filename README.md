@@ -32,8 +32,8 @@ Each line turns green when it is ready. *Settings* opens the same window later.
 
 **Measuring.** Let the projector run for 15 to 20 minutes, best at LD Power 100, then three steps:
 
-1. **Meter on the screen**: press Measure.
-2. **Meter in the beam**, diffuser on: press Measure. The diffuser correction is made from these two.
+1. **Meter on the screen**: press Measure, aim by the live nits, then Measure here.
+2. **Meter in the beam**, diffuser on: press Measure, place it by the live lux, then Measure here. The diffuser correction is made from these two.
 3. **Sweep every aperture**: choose the target white and press Run sweep. The report is made at the end.
 
 While a step runs, the parts it does on its own are listed under it (connecting, setting up, each
@@ -177,7 +177,8 @@ so they show close to its own gamut.
 
 ## Placing the meter
 
-- **Screen:** on its stand facing the screen, aimed at the middle of the 10% window, as for HCFR.
+- **Screen:** on its stand facing the screen, aimed at the middle of the 10% window, as for HCFR. Step 1
+  shows live nits while you aim it, and says when the reading is steady.
 - **Beam:** diffuser over the sensor, the meter in the beam facing the lens, inside the white window.
   Step 2 shows live lux while you place it (`baseline --pos beam --aim` on the command line). Get it as
   bright as the meter takes: black at the closed apertures is thousands of times darker, and with too

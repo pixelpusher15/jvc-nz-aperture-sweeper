@@ -564,7 +564,7 @@ def lux_limit(name, xyz):
     if 'i1 DisplayPro' not in name and not SIM: return None
     return min(ACCURATE_LUX, float(.9 * xyz[1] * I1D3_MAX_HZ / max(np.linalg.solve(I1D3_HZ_TO_XYZ, xyz).max(), 1e-9)))
 def aim(S, m, j, ctx):
-    """live lux while the meter is moved, until `go` (or Enter) comes in; `cancel` or the end of input stops"""
+    """live lux (nits on the screen) while the meter is moved, until `go` (or Enter) comes in; `cancel` or the end of input stops"""
     words = queue.Queue()
     def listen():
         for l in sys.stdin or (): words.put(l.strip().lower() or 'go')
@@ -578,8 +578,9 @@ def aim(S, m, j, ctx):
         if time.time() - ping > 25: j.read('PW'); ping = time.time()      # the projector drops a quiet connection after a minute
         state, xyz = m.glance(); ok = state == 'ok'
         if ok:
-            lim = lux_limit(m.name, xyz); log_reading(S, dict(ctx, t=now(), step='aim', pattern='W', xyz=xyz, unit='lux', meter=m.name))
-            prog('aim', round(xyz[1]), round(lim) if lim else 0, state)
+            beam = m.pos == 'beam'; lim = lux_limit(m.name, xyz) if beam else None
+            log_reading(S, dict(ctx, t=now(), step='aim', pattern='W', xyz=xyz, unit='lux' if beam else 'cd/m2', meter=m.name))
+            prog('aim', round(xyz[1]) if beam else round(xyz[1], 1), round(lim) if lim else 0, state)
         else: prog('aim', 0, 0, state)
 def check_linear(B):
     """red, green and blue should add up to white in the beam as they do on the screen; near its limit a meter falls short"""
