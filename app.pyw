@@ -90,7 +90,7 @@ SUBS = {
     1: [('pgen', 'PGenerator to BT.2020, RGB 0-255'), ('connect', 'Connect to the projector'), ('setup', 'BT.2020, High Bright, gains and offsets 0'),
         ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings')],
     2: [('pgen', 'PGenerator to BT.2020, RGB 0-255'), ('connect', 'Connect to the projector'), ('setup', 'BT.2020, High Bright, gains and offsets 0'),
-        ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings'),
+        ('aim', 'Place the meter'), ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings'),
         ('fit', 'Make the diffuser correction')],
     3: [('pgen', 'PGenerator to BT.2020, RGB 0-255'), ('connect', 'Connect to the projector'), ('gaintest', 'BT.2020, High Bright, gains and offsets 0'),
         ('aperture', 'Calibrate white, measure contrast, brightness and gamut'), ('restore', 'Restore the projector\'s settings'),
@@ -868,7 +868,7 @@ class App(tk.Tk):
         self.say('\n› ' + ' '.join(args), 'cmd')
         env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
         self.proc = subprocess.Popen([PY, os.path.join(HERE, 'sweeper.py'), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL, cwd=HERE, env=env, creationflags=NO_WINDOW, text=True, encoding='utf-8', errors='replace')
+                                     stdin=subprocess.PIPE if '--aim' in args else subprocess.DEVNULL, cwd=HERE, env=env, creationflags=NO_WINDOW, text=True, encoding='utf-8', errors='replace')
         self.out = []
         def reader(p):
             for line in p.stdout: self.q.put(('line', line.rstrip()))
@@ -882,6 +882,7 @@ class App(tk.Tk):
         if not st: return
         key, i, n, detail = (line[1:].split('|', 3) + ['', '', ''])[:4]
         keys = [k for k, _ in SUBS[st.n]]
+        if key == 'aim': st.activate(key); return self.aim_show(int(i or 0), int(n or 0), detail)
         if key in keys:
             st.activate(key)
             frac = (int(i) / int(n)) if i and n else None
@@ -929,7 +930,7 @@ class App(tk.Tk):
 
     def finished(self, code):
         step = self.running
-        self.busy = False; self.proc = None; self.running = None
+        self.busy = False; self.proc = None; self.running = None; self.aim_close()
         pending, self.pending = self.pending, None
         if pending and self.quiet:                              # the background check is over: start what was asked for
             self.finished_quiet(code); return pending()
@@ -944,6 +945,9 @@ class App(tk.Tk):
             self.running = step if done else None               # keep the step lit while the next command of it starts
             if done: done()
             if not self.busy: self.running = None
+            self.refresh(); return
+        if code == 5:                                           # cancelled while placing the meter
+            if step: self.steps[step].reset(); self.steps[step].show_subs(False); self.shown = None
             self.refresh(); return
         kind, err = error_line(self.out)
         if 'NEEDS PASSWORD' in err:
@@ -1064,9 +1068,61 @@ class App(tk.Tk):
 
     def do_beam(self):
         if not self.set_up(): return
-        self.place('Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and not right at the lens.\n\n'
-                   'Leave it there until the sweep is finished.', lambda:
-                   self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam', *self.mode_args()], ['fit']], step=2))
+        self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam', '--aim', *self.mode_args()], ['fit']], step=2)
+
+    # ------------------------------------------------------------ placing the meter in the beam, by its live lux
+    def aim_open(self):
+        d, f = self._dlg('Place the meter in the beam'); A = self.aim = dict(d=d, best=0)
+        lab(f, 'Diffuser over the sensor, facing the lens, in the middle of the white window. Move it toward the lens until the bar is in the green, then tilt it for the highest number.',
+            'Card.Hint.TLabel', wraplength=520, justify='left').pack(anchor='w', pady=(8, 6))
+        row = tk.Frame(f, bg=CARD); row.pack(fill='x')
+        A['lux'] = lab(row, '…', font=(F, 60, 'bold')); A['lux'].pack(side='left')
+        lab(row, 'lux', 'Card.Hint.TLabel', font=(F, 20)).pack(side='left', anchor='s', padx=(10, 0), pady=(0, 16))
+        A['peak'] = lab(row, '', 'Card.Hint.TLabel', justify='right'); A['peak'].pack(side='right', anchor='s', pady=(0, 18))
+        A['bar'] = tk.Canvas(f, width=540, height=46, bg=CARD, highlightthickness=0); A['bar'].pack(anchor='w', pady=(2, 8))
+        A['say'] = lab(f, 'Reading…', font=(F, 12, 'bold'), wraplength=540, justify='left'); A['say'].pack(anchor='w')
+        A['more'] = lab(f, 'Leave it exactly there until the sweep is finished.', 'Card.Hint.TLabel', wraplength=540, justify='left'); A['more'].pack(anchor='w', pady=(4, 16))
+        bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e')
+        A['go'] = RoundButton(bb, 'Measure here', lambda: self.aim_send('go'), kind='primary'); A['go'].pack(side='right', padx=(8, 0)); A['go'].configure(state='disabled')
+        RoundButton(bb, 'Cancel', lambda: self.aim_send('cancel')).pack(side='right')
+        d.protocol('WM_DELETE_WINDOW', lambda: self.aim_send('cancel')); d.bind('<Escape>', lambda *_: self.aim_send('cancel'))
+        self.place_over(d); dark_title(d); d.grab_set()
+
+    def aim_show(self, lux, limit, state):
+        if getattr(self, 'aim', None) == 'sent': return         # Measure or Cancel was pressed: these are the last few lines
+        if not getattr(self, 'aim', None): self.aim_open()
+        A = self.aim; lo, best, hi = sweeper.AIM_LOW, sweeper.AIM_BEST, sweeper.AIM_HIGH; p = lux / limit if limit else 0
+        if state == 'bright': text, col = 'Too bright for the meter. Move it back.', RED
+        elif state == 'diffuser': text, col = 'Turn the diffuser over the sensor.', AMBER
+        elif not limit: text, col = 'Get as much light on it as you can, short of too bright.', INK
+        elif p > hi: text, col = 'Too close to the limit. Move it back a little.', RED
+        elif p >= lo: text, col = 'That\'s it. Hold it there.', GREEN
+        else:
+            text = 'Closer. Try about %d%% of this distance from the lens.' % max(5, 5 * round(20 * math.sqrt(p / best))) if p > .005 else 'Hardly any light. Is it in the white window, facing the lens?'
+            col = AMBER
+            if lux >= sweeper.AIM_ENOUGH: text = text.replace('Closer. Try', 'This will do. Closer is better: try'); col = INK
+        ok = state == 'ok'
+        if ok: A['best'] = max(A['best'], lux)
+        A['lux'].configure(text='{:,}'.format(lux) if ok else '—'); A['say'].configure(text=text, foreground=col)
+        A['peak'].configure(text='highest so far\n{:,}'.format(A['best']) if A['best'] else ''); A['go'].configure(state='normal' if ok and p <= 1 else 'disabled')
+        c = A['bar']; c.delete('all'); w = 540
+        if limit: A['limit'] = limit
+        limit = A.get('limit')
+        if limit:
+            c.create_image(0, 0, image=rimg(w, 20, 6, LINE), anchor='nw'); c.create_rectangle(w * lo, 0, w * hi, 20, fill='#1d5a2c', width=0)
+            n = w if state == 'bright' else int(w * min(p, 1))
+            if n >= 14: c.create_image(0, 4, image=rimg(n, 12, 5, col if col != INK else ACCENT), anchor='nw')
+            for v, t in ((lo, '{:,}'.format(round(limit * lo, -2))), (hi, '{:,}'.format(round(limit * hi, -2)))): c.create_text(w * v, 34, text=t.replace('.0', ''), fill=DIM, font=(F, 9))
+            c.create_text(w, 34, text='limit', fill=DIM, font=(F, 9), anchor='e'); c.create_text(0, 34, text='0', fill=DIM, font=(F, 9), anchor='w')
+
+    def aim_send(self, word):
+        try: self.proc.stdin.write(word + '\n'); self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError): pass
+        self.aim_close(); self.aim = 'sent'
+
+    def aim_close(self):
+        A = getattr(self, 'aim', None); self.aim = None
+        if isinstance(A, dict) and A['d'].winfo_exists(): A['d'].grab_release(); A['d'].destroy()
 
     def do_sweep(self):
         if not self.set_up(): return
@@ -1161,7 +1217,7 @@ class App(tk.Tk):
         for i, ap in enumerate(APS):
             f = F.get(str(ap)); tags = ['odd'] if i % 2 else []
             if f: self.tv.insert('', 'end', tags=tags, values=(ap, ' · '.join(map(str, f['gains'])), '%.2f → %.2f' % (f['dE_start'], f['white_dE']),
-                                                              '{:,}:1'.format(f['contrast']) if f['contrast'] else '—',
+                                                              ('≈ ' if len({tuple(k) for k in f.get('Ks', ())}) == 1 else '') + '{:,}:1'.format(f['contrast']) if f['contrast'] else '—',
                                                               '%.0f nits' % f['nits'] if f.get('nits') else '%.0f%%' % (100 * f['W'][1] / w0) if w0 else '', f['status']))
             else: self.tv.insert('', 'end', tags=tags + ['todo'], values=(ap, '', '', '', '', ''))
         self.F = F; self.draw_chart(); self.update_pill()

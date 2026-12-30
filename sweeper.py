@@ -550,6 +550,41 @@ def projector_state(j):
 
 # ---------------------------------------------------------------- meter
 class MeterError(RuntimeError): pass
+class Cancelled(Exception): pass
+
+# How close the i1 Display Pro is to its limit in the beam. ArgyllCMS (3.5.0, i1d3.c) refuses a reading once a sensor
+# passes 250 kHz. The matrix is the one it uses for the diffuser, read from one meter; others differ by a few percent,
+# which the margin below the limit covers. X-Rite itself rates the meter to 5,000 lux; see check_linear().
+I1D3_HZ_TO_XYZ = np.array([[.191664, -.115401, .091375], [.072277, .091610, .003967], [-.001643, .003309, .439573]])
+I1D3_MAX_HZ = 250000
+AIM_LOW, AIM_BEST, AIM_HIGH = .70, .80, .90     # of the limit: where the meter should be
+AIM_ENOUGH = 10000                              # lux on open white from which the darkest blacks still read well
+def lux_limit(name, xyz):
+    """the most lux this meter takes for light of this color; None for a meter this is not known for"""
+    if 'i1 DisplayPro' not in name and not SIM: return None
+    return float(xyz[1] * I1D3_MAX_HZ / max(np.linalg.solve(I1D3_HZ_TO_XYZ, xyz).max(), 1e-9))
+def aim(S, m, j, ctx):
+    """live lux while the meter is moved, until `go` (or Enter) comes in; `cancel` or the end of input stops"""
+    words = queue.Queue()
+    def listen():
+        for l in sys.stdin or (): words.put(l.strip().lower() or 'go')
+        words.put('cancel')
+    show('W'); threading.Thread(target=listen, daemon=True).start(); ok = False; ping = time.time()
+    while True:
+        try: w = words.get_nowait()
+        except queue.Empty: w = None
+        if w == 'cancel': raise Cancelled()
+        if w == 'go' and ok: nap(2); return
+        if time.time() - ping > 25: j.read('PW'); ping = time.time()      # the projector drops a quiet connection after a minute
+        state, xyz = m.glance(); ok = state == 'ok'
+        if ok:
+            lim = lux_limit(m.name, xyz); log_reading(S, dict(ctx, t=now(), step='aim', pattern='W', xyz=xyz, unit='lux', meter=m.name))
+            prog('aim', round(xyz[1]), round(lim) if lim else 0, state)
+        else: prog('aim', 0, 0, state)
+def check_linear(B):
+    """red, green and blue should add up to white in the beam as they do on the screen; near its limit a meter falls short"""
+    add = lambda b: sum(b[c][1] for c in 'RGB') / b['W'][1]
+    return add(B['beam']) / add(B['screen']) - 1
 
 class Meter:
     """one spotread session for many readings"""
@@ -583,11 +618,12 @@ class Meter:
                 if self.p.poll() is not None: break
                 continue
             if re.search(pat, buf, re.I | re.S): return buf
-            if re.search(r'saturat', buf, re.I):
-                raise MeterError('the meter is saturated (too much light). Move it further from the lens.')
+            if re.search(r'saturat|too bright', buf, re.I):
+                raise MeterError('there is too much light for the meter. Move it a little further from the lens.')
             if re.search(r'failed|error|no instrument|not found', buf, re.I) and re.search(r'\n', buf[-200:]):
                 time.sleep(.5)
                 while not self.q.empty(): buf += self.q.get()
+                if re.search('too bright', buf, re.I): raise MeterError('there is too much light for the meter. Move it a little further from the lens.')
                 raise MeterError('spotread: ' + buf.strip()[-400:] + '\n(Close AutoCal and HCFR if either is open: they hold the meter.)')
         raise MeterError('spotread did not answer: ' + buf.strip()[-400:])
     def read(self):
@@ -598,6 +634,33 @@ class Meter:
         o += self._wait(r'any other key to take a reading', 30)
         self.said = ' | '.join(l.strip() for l in o.splitlines() if re.search(r'XYZ|Ambient|CCT|temperature', l))
         return [float(x) for x in m.groups()]
+    def glance(self):
+        """a reading that may fail without ending anything: ('ok', XYZ), ('bright', None) or ('diffuser', None)"""
+        if SIM:
+            seq = os.environ.get('SWEEP_SIM_LUX', '').split(','); i = self.seen = getattr(self, 'seen', -1) + 1; time.sleep(.05)
+            v = seq[min(i, len(seq) - 1)] if seq[0] else ''
+            if v in ('bright', 'diffuser'): return v, None
+            x = sim_read(self.pos); return 'ok', [c * float(v) / x[1] for c in x] if v else x
+        self.p.stdin.write(b'\n'); self.p.stdin.flush(); buf = ''; end = time.time() + 40; again = r'any other key to take a reading'
+        while time.time() < end:
+            try: buf += self.q.get(timeout=.2)
+            except queue.Empty:
+                if self.p.poll() is not None: break
+                continue
+            m = re.search(r'XYZ:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)', buf)
+            if m and re.search(again, buf[m.end():], re.I): return 'ok', [float(x) for x in m.groups()]
+            w = re.search(r'wrong position', buf, re.I)
+            if w and re.search(again, buf[w.end():], re.I): return 'diffuser', None
+            if re.search(r'to retry:', buf):
+                if not re.search('too bright', buf, re.I): raise MeterError('spotread: ' + buf.strip()[-400:])
+                self.p.stdin.write(b'\n'); self.p.stdin.flush(); self._again(again); return 'bright', None
+        raise MeterError('the meter stopped answering: ' + buf.strip()[-300:])
+    def _again(self, pat):
+        """back at the prompt after a failed reading"""
+        buf = ''; end = time.time() + 20
+        while time.time() < end and not re.search(pat, buf, re.I):
+            try: buf += self.q.get(timeout=.2)
+            except queue.Empty: pass
     def close(self):
         if SIM: return
         try: self.p.stdin.write(b'q\n'); self.p.stdin.flush(); self.p.wait(5)
@@ -924,7 +987,10 @@ def cmd_baseline(a):
         g = [0, 0, 0]
         nap(APERTURE_WAIT if moved else 2)
         m = Meter(a.pos); S['meter_' + a.pos] = m.name
-        try: r = measure(S, m, dict(step='baseline', pos=a.pos, ap=0, temp=temp, gains=g), ['W', 'R', 'G', 'B'] * 2, stage='read')   # twice, averaged
+        ctx = dict(step='baseline', pos=a.pos, ap=0, temp=temp, gains=g)
+        try:
+            if a.aim: aim(S, m, j, ctx)
+            r = measure(S, m, ctx, ['W', 'R', 'G', 'B'] * 2, stage='read')   # twice, averaged
         finally: m.close(); blank(); save(S); log_csv(S)
     finally:
         try: put_back(j, a.keep)
@@ -975,6 +1041,8 @@ def cmd_fit(a):
     for r in rows: print('  %-5s screen x %.4f y %.4f | beam x %.4f y %.4f | shift %.2f -> %.2f after correction'
                          % (r['color'], *r['screen_xy'], *r['beam_xy'], r['diffuser_shift_dE'], r['after_correction_dE']))
     print('White at aperture 0: %s lux at the meter = %.1f nits on the screen, so 1 nit = %.2f lux.' % ('{:,.0f}'.format(L[3][1]), Y, L[3][1] / Y))
+    off = check_linear(B)
+    if abs(off) > .04: print('NOTE: in the beam, red, green and blue do not add up to white the way they do on the screen (%.1f%% off). The meter may be too close to its limit: move it back a little and do step 2 again.' % (100 * abs(off)))
     print('Baselines taken %.0f min apart.%s' % (gap, '  NOTE: over 15 min; the light may have changed in between.' if gap > 15 else ''))
     print('Saved: %s\nNext, meter left where it is: sweep' % os.path.join(SESS_DIR, 'diffuser_correction.json'))
 
@@ -1066,10 +1134,11 @@ def cmd_sweep(a):
                 W = measure(S, m, ctx(), ['W'], M, stage='aperture', detail='%s · gains %s' % (here, gstr(g)))['W'][0]
                 learn_p(S, P, W_old, g_old, W, g)
             r = measure(S, m, ctx(), ['K', 'K', 'W', 'R', 'G', 'B'], M, stage='aperture', detail='%s · contrast and gamut' % here)
+            stuck = len({tuple(x['xyz']) for x in S['readings'][-6:-4]}) == 1      # the same to the last digit: counting single pulses, so in coarse steps
             K = np.mean(r['K'], 0); W2 = r['W'][0]; Wm = (W + W2) / 2
             con = Wm[1] / K[1] if K[1] > 0 else None
             nits = round(float(Wm[1]), 3) if fit['session'] == S['name'] else None      # only with the meter where it was for the beam reading
-            S['sweep'][str(ap)] = dict(t=now(), nits=nits, black_nits=round(float(K[1]), 6) if nits else None,
+            S['sweep'][str(ap)] = dict(t=now(), black_at_meter_limit=stuck, nits=nits, black_nits=round(float(K[1]), 6) if nits else None,
                                        lux=round(float((np.linalg.inv(M) @ Wm)[1]), 3), primaries={n: r[n][0].tolist() for n in 'RGB'}, color_profile=st['color_profile'], ap=ap, temp=temp, gains=list(g), status=status, rounds=rounds,
                                        W=Wm.tolist(), K=K.tolist(), Ks=[v.tolist() for v in r['K']], contrast=round(con) if con else None,
                                        white_dE=round(white_dE(Wm), 3), dE_start=rounds[0]['dE'], drift_pct=round(abs(W2[1] / W[1] - 1) * 100, 2),
@@ -1077,6 +1146,7 @@ def cmd_sweep(a):
             save(S)
             print('  aperture %3d  DONE (%s): gains %s, contrast %s:1, %s, white moved %.1f%% during contrast'
                   % (ap, status, gstr(g), '{:,}'.format(round(con)) if con else 'n/a', '%.1f nits on screen' % nits if nits else 'nits unknown (correction from another session)', S['sweep'][str(ap)]['drift_pct']))
+            if stuck: print('  NOTE: black is at the limit of what the meter can read here, so this contrast is approximate. More light on the meter helps: place it closer to the lens.')
             if not con: print('  NOTE: black read 0 or less: below what the meter can read here.')
         prog('aperture', len(todo), len(todo), 'all %d done' % len(todo))
     finally:
@@ -1175,7 +1245,7 @@ def cmd_report(a):
     rows = []
     for ap in aps:
         f = F[str(ap)]
-        rows.append(dict(aperture=ap, contrast=f['contrast'], nits_on_screen=f.get('nits'), black_nits=f.get('black_nits'), lux_at_meter=f.get('lux'), white_Y=round(f['W'][1], 3), black_Y=round(f['K'][1], 6),
+        rows.append(dict(aperture=ap, contrast=f['contrast'], nits_on_screen=f.get('nits'), black_nits=f.get('black_nits'), lux_at_meter=f.get('lux'), contrast_approximate=f.get('black_at_meter_limit'), white_Y=round(f['W'][1], 3), black_Y=round(f['K'][1], 6),
                          light_pct_of_ap0=round(100 * f['W'][1] / W0, 1) if W0 else None, gain_red=f['gains'][0], gain_green=f['gains'][1],
                          gain_blue=f['gains'][2], white_dE_start=f['dE_start'], white_dE_end=f['white_dE'], rounds=len(f['rounds']),
                          **{'%s_%s' % (n, c): round(v, 4) for n, p in (('red', 'R'), ('green', 'G'), ('blue', 'B')) for c, v in zip('xy', xy(f['primaries'][p]) if f.get('primaries') else ())},
@@ -1248,6 +1318,7 @@ def main():
     p.add_argument('--mode', choices=tuple(MODES), default='custom1', help='the custom color temperature to read High Bright in')
     p.add_argument('--correction-ready', action='store_true', help="that mode's Correction is already High Bright (when the projector will not say)")
     p.add_argument('--keep', action='store_true', help='leave aperture 0 and the rest set afterwards')
+    p.add_argument('--aim', action='store_true', help='show live lux first, to place the meter; Enter goes on')
     p = sub.add_parser('sweep'); p.add_argument('--mode', choices=tuple(MODES), default='custom1',
                                                        help='the one color temperature whose gains are changed, based on High Bright')
     p.add_argument('--correction-ready', action='store_true', help="that mode's Correction is already High Bright (when the projector will not say)")
@@ -1265,6 +1336,7 @@ def main():
         if argv[i] == '--apertures': argv[i:i + 2] = ['--apertures=' + argv[i + 1], '']
     a = ap.parse_args([x for x in argv if x != ''])
     try: globals()['cmd_' + a.cmd.replace('-', '_')](a)
+    except Cancelled: print('Cancelled.'); sys.exit(5)
     except JvcError as e: sys.exit('PROJECTOR: %s' % e)
     except MeterError as e: sys.exit('METER: %s' % e)
     except PgenError as e: sys.exit('PATTERN GENERATOR %s did not answer: %s (is the receiver on "PGen"?)' % (PGEN_HOST, e))
