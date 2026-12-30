@@ -1050,17 +1050,23 @@ class App(tk.Tk):
 
     def mode_args(self): return ['--mode', MODES[self.v_mode.get()]] + (['--correction-ready'] if self.v_mode.get() in self.ready_modes else [])
 
-    def place(self, text):
-        return self.dialog('Place the meter', text, ('Cancel', 'Measure'))
+    def place(self, text, go):
+        """put the white window up to aim at, ask for the meter, then go on"""
+        def ask():
+            if self.dialog('Place the meter', text + '\n\nThe white window is up now. If you don\'t see it, put the receiver on the PGenerator\'s input.', ('Cancel', 'Measure')): go()
+            else: self.run(['window', '--off'])
+        self.run(['window'], ask)
 
     def do_screen(self):
-        if not self.set_up() or not self.place('Put the meter on its stand facing the screen, aimed at the middle of the white window.'): return
-        self.chain(self.session_cmds(lambda S: not S or S.get('sweep')) + [['baseline', '--pos', 'screen', *self.mode_args()]], step=1)
+        if not self.set_up(): return
+        self.place('Put the meter on its stand facing the screen, aimed at the middle of the white window.', lambda:
+                   self.chain(self.session_cmds(lambda S: not S or S.get('sweep')) + [['baseline', '--pos', 'screen', *self.mode_args()]], step=1))
 
     def do_beam(self):
-        if not self.set_up() or not self.place('Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and '
-                                                 'not right at the lens.\n\nLeave it there until the sweep is finished.'): return
-        self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam', *self.mode_args()], ['fit']], step=2)
+        if not self.set_up(): return
+        self.place('Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and not right at the lens.\n\n'
+                   'Leave it there until the sweep is finished.', lambda:
+                   self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam', *self.mode_args()], ['fit']], step=2))
 
     def do_sweep(self):
         if not self.set_up(): return

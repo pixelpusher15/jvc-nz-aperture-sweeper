@@ -209,6 +209,7 @@ is installed; `report.html` opens in any browser.
 |---|---|
 | `check [--meter screen\|beam]` | Projector settings, pattern generator, meter files; with `--meter`, one white reading |
 | `new NAME` | Starts a session |
+| `window [--off]` | Puts the white window up, to aim the meter |
 | `dynamic-off` | Turns Dynamic Control off until `restore` |
 | `baseline --pos screen` | Screen baseline |
 | `baseline --pos beam` | Beam baseline |

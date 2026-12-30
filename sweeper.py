@@ -1104,6 +1104,9 @@ def cmd_password(a):
     try: j._connect(ask=True)
     finally: j.close()
 
+def cmd_window(a):
+    show('K' if a.off else 'W'); print('White window %s.' % ('off' if a.off else 'on the screen'))
+
 def cmd_dynamic_off(a):
     """noted first, so `restore` can turn it back on whatever happens next"""
     mv = found_moved()
@@ -1254,6 +1257,7 @@ def main():
     for n in ('fit', 'report'): sub.add_parser(n)
     p = sub.add_parser('restore'); p.add_argument('--from', dest='source', metavar='ADDRESS', help='the projector had this address when the run was cut off')
     p.add_argument('--not-from', metavar='ADDRESS', help='the run cut off at this address was on another projector')
+    p = sub.add_parser('window', help='put the white window up, to aim the meter'); p.add_argument('--off', action='store_true')
     sub.add_parser('dynamic-off', help='turn Dynamic Control off until `restore`')
     p = sub.add_parser('password'); p.add_argument('--forget', action='store_true', help='remove the saved password')
     argv = sys.argv[1:]                       # "--apertures -8,-9" would read as an option: glue it on
