@@ -30,7 +30,7 @@ colorimeter such as the i1 Display Pro. Download this folder and double-click `S
 
 Each line turns green when it is ready. *Settings* opens the same window later.
 
-**Measuring.** Set LD Power to 100, let the projector run for 15 to 20 minutes, then three steps:
+**Measuring.** Let the projector run for 15 to 20 minutes, best at LD Power 100, then three steps:
 
 1. **Meter on the screen**: press Measure.
 2. **Meter in the beam**, diffuser on: press Measure. The diffuser correction is made from these two.
@@ -88,13 +88,13 @@ The same for both baselines and the sweep, so everything is measured in one stat
 |---|---|
 | PGenerator | RGB, full range (0-255), BT.2020, SDR |
 | Projector | Color Profile BT.2020 (the widest without a filter), Input Level Enhanced (0-255). If the picture mode doesn't take BT.2020: picture mode Natural |
+| Projector | LD Power 100 |
 | Projector | Color Temp Custom1 or Custom2, Correction High Bright, gains 0 0 0, offsets 0 0 0 |
 
-Each picture mode has its own settings, LD Power included. If the laser is at another level in Natural, the
-tool switches back and says so: it never changes the laser itself.
+Each picture mode has its own settings; both modes get theirs back.
 
 The gains then change at each aperture of the sweep, aperture 0 included. The projector's own settings go
-back after every step. The PGenerator and Dynamic Control stay changed between the steps, and go back
+back after every step. The PGenerator, LD Power and Dynamic Control stay changed between the steps, and go back
 when the sweep is finished, on *Restore settings* or Stop, or when the app closes. The tool notes what the
 projector says it receives, and warns if it isn't BT.2020 in RGB.
 
@@ -129,12 +129,12 @@ projector says it receives, and warns if it isn't BT.2020 in RGB.
 
 The tool changes only the settings listed above, and the gains and offsets of the one mode you choose.
 It checks each change by reading it back: the projector ignores what it won't take, without saying so.
-It never touches the laser current and saves nothing to the projector's calibration memory.
+It saves nothing to the projector's calibration memory.
 
 ## Before a run
 
 - Projector at **LD Power 100**, and on for 15 to 20 minutes (recommended). The tool says so if the
-  light is still changing during a baseline, or if the laser current changes during a session.
+  light is still changing during a baseline.
 - Gamma 2.4. The rest is set for you (see below). If
   Dynamic Control is on, the app offers to turn it off, and turns it back on when the sweep is finished
   or you close the app. The tool won't measure without a signal.

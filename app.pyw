@@ -666,7 +666,7 @@ class App(tk.Tk):
 
         sc = RoundCard(left, pad=18); sc.pack(fill='both', expand=True); st = sc.inner
         lab(st, 'BEFORE YOU START', 'Card.Section.TLabel').pack(anchor='w')
-        lab(st, 'Set LD Power to 100 and let the projector run for 15 to 20 minutes.', 'Card.Hint.TLabel', wraplength=400, justify='left').pack(anchor='w', pady=(5, 0))
+        lab(st, 'Let the projector run for 15 to 20 minutes, best at LD Power 100. The app sets it to 100 if it is not.', 'Card.Hint.TLabel', wraplength=400, justify='left').pack(anchor='w', pady=(5, 0))
         w3 = tk.Frame(st, bg=CARD); w3.pack(fill='x', pady=(10, 0))
         lab(w3, 'Color Temp to use', 'Card.Hint.TLabel').pack(side='left', padx=(0, 12))
         self.v_mode = tk.StringVar(value='Custom1'); Segmented(w3, list(MODES), self.v_mode).pack(side='left')
@@ -1041,7 +1041,7 @@ class App(tk.Tk):
         """an earlier run was cut off before the projector was put back"""
         if self.busy or not self.same_projector(): return
         f = self.left_over()
-        if f and self.dialog('Restore the projector\'s settings?', 'A run on %s did not finish, so this is not back yet: %s.' % (f['t'][:16], 'the settings it was measuring with' if 'aperture' in f else 'Dynamic Control off' if 'dynamic' in f else 'the PGenerator\'s signal changed'),
+        if f and self.dialog('Restore the projector\'s settings?', 'A run on %s did not finish, so this is not back yet: %s.' % (f['t'][:16], 'the settings it was measuring with' if 'aperture' in f else 'Dynamic Control, LD Power or the PGenerator\'s signal'),
                                                ('Not now', 'Restore'), 'warn'): self.do_restore()
 
     def session_cmds(self, new_if):

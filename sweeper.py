@@ -94,6 +94,7 @@ POS_FLAGS = {'screen': ['-p'], 'beam': ['-a']}
 PATTERNS = dict(W=(255, 255, 255), R=(255, 0, 0), G=(0, 255, 0), B=(0, 0, 255), K=(0, 0, 0))
 HIGH_BRIGHT = '09'
 WIDE = '24'                                     # Color Profile BT.2020 (Normal): the widest that puts no filter in the light
+LASER_100 = 219                                 # the laser current LD Power 100 stands for (0 is 109)
 NATURAL = '03'                                  # the picture mode that takes it
 PROFILES = {'00': 'Off', '03': 'BT.709', '04': 'Cinema', '08': 'Video', '0B': 'BT.2020 (Wide)', '21': 'DCI', '23': 'Vivid', '24': 'BT.2020', '26': 'Auto'}
 LEVELS = {'0': 'Standard (16-235)', '1': 'Enhanced (0-255)', '2': 'Super White (16-255)', '3': 'Auto'}
@@ -408,6 +409,7 @@ class Jvc:
         elif cmd == 'PMDC': _sim['dc'] = value
         elif cmd == 'PMPR':
             if os.environ.get('SWEEP_SIM_NO_2020') not in ('1', _sim['pm']) or value != WIDE: _sim['prof'] = value
+        elif cmd == 'PMCV': _sim['laser'] = _num(value)
         elif cmd == 'ISIL': _sim['level'] = value
         elif cmd == 'PMPM' and value != _sim['pm']:
             own = ('ap', 'temp', 'gains', 'corr', 'dc', 'prof', 'offs', 'laser')
@@ -717,6 +719,12 @@ def note_mode(j, code):
 
 def _put(j, f, dynamic):
     _put_found(j, f)
+    if dynamic and f.get('laser'):
+        own = j.read('PMPM')
+        for mode, v in f['laser'].items():
+            if mode: j.put_mode(mode)
+            j.put('PMCV', v, 'its LD Power back')
+        if own: j.put_mode(own)
     if dynamic and 'dynamic' in f: j.set_dynamic(f['dynamic'])      # last: it belongs to the picture mode as found
 def _put_found(j, f):
     if 'aperture' not in f: return
@@ -743,7 +751,7 @@ def restore(j=None, dynamic=True):
     dynamic=False, between the steps: Dynamic Control stays off, and stays noted"""
     f = found_pending()
     if not f: print('Nothing to put back: the projector is as it was found.'); return
-    ok = not ('aperture' in f or (dynamic and 'dynamic' in f))          # only the PGenerator is left: leave the projector alone
+    ok = not ('aperture' in f or (dynamic and ('dynamic' in f or 'laser' in f)))          # only the PGenerator is left: leave the projector alone
     if j and not ok:
         try: _put(j, f, dynamic); ok = True
         except (JvcError, OSError): j.close()
@@ -752,9 +760,10 @@ def restore(j=None, dynamic=True):
         try: _put(j2, f, dynamic)
         finally: j2.close()
     left = 'dynamic' in f and not dynamic
-    keep = {k: f[k] for k in (('dynamic', 'pgen') if not dynamic else ('pgen',)) if k in f}      # these stay as they are between the steps
+    keep = {k: f[k] for k in (('dynamic', 'laser', 'pgen') if not dynamic else ('pgen',)) if k in f}      # these stay as they are between the steps
     _found_save(dict(keep, t=f['t']) if keep else None)
     if 'dynamic' in f: print('Dynamic Control stays off until the settings are restored.' if left else 'Dynamic Control is back on (%s).' % DYNAMIC.get(f['dynamic'], f['dynamic']))
+    if dynamic and 'laser' in f: print('LD Power is back at %s.' % ', '.join('%.0f' % ((_num(v) - 109) / 1.1) for v in f['laser'].values()))
     if 'aperture' in f: print('Settings put back and checked: aperture %d, color temperature %s%s' % (f['aperture'], TEMP_NAMES.get(f['temp'], f['temp']),
           ''.join('; %s: %sgains %s' % (TEMP_NAMES.get(c, c), 'Correction %s, ' % TEMP_NAMES.get(m['correction'], m['correction']) if m['correction'] else '', gstr(m['gains']))
                   for c, m in f['modes'].items()) + ('; Color Profile %s' % PROFILES.get(f['profile'], f['profile']) if f.get('profile') else '')))
@@ -790,9 +799,6 @@ def to_natural(j, st):
     if dc not in (None, '0'): there['dynamic_there'] = dc
     _found_save(dict(f, **there))
     print('Picture mode Natural for this: the one it was in does not take BT.2020. It goes back afterwards.')
-    lc = j.read('PMCV')
-    if lc is not None and st['laser_current'] is not None and _num(lc) != st['laser_current']:
-        raise JvcError('LD Power is not the same in picture mode Natural (laser current %d there, %d in the mode it was in). Choose Natural in the menu, set LD Power to 100 there, then start again.' % (_num(lc), st['laser_current']))
     if 'dynamic_there' in there: j.set_dynamic('0')
     return dict(st, picture_mode=NATURAL, gamma=there['gamma'], dynamic_control='0' if dc is not None else None)
 
@@ -804,6 +810,7 @@ def prepare(j, S, st, temp, step, ready, **more):
     if not wide():
         if st['picture_mode'] != NATURAL: st = to_natural(j, st)
         if not wide(): p = j.read('PMPR'); print('  NOTE: the projector does not take Color Profile BT.2020, so it is measured in %s.' % PROFILES.get(p, p))
+    S['laser_current'] = laser_100(j); st = dict(st, laser_current=S['laser_current'])
     lev = j.read('ISIL')
     if lev is not None and lev != '1' and not j.set('ISIL', '1') and j.read('ISIL') != '3':
         raise JvcError('its Input Level is %s and it will not change. Set it to Enhanced (0-255) in the menu: the patterns are 0 to 255.' % LEVELS.get(lev, lev))
@@ -828,11 +835,15 @@ def signal_back(j, st):
         nap(1.5); st['signal'] = j.read('SC')
     return st
 
-def check_laser(S, st):
-    lc = st.get('laser_current')
-    if S.get('laser_current') is None: S['laser_current'] = lc
-    elif lc != S['laser_current']:
-        print('  WARNING: the laser current reads %s, %s at the start of the session. Was LD Power changed?' % (lc, S['laser_current']))
+def laser_100(j):
+    """LD Power 100 in the picture mode in use. It stays there between the steps, for the light to stay steady; `restore` puts it back"""
+    lc = j.read('PMCV')
+    if lc is None: print('  NOTE: the projector does not say its LD Power. Check in the menu that it is 100.'); return None
+    if _num(lc) != LASER_100:
+        f = found_pending(); mode = j.read('PMPM'); f['laser'] = dict({mode: lc}, **f.get('laser', {})); _found_save(f)      # the first note of a mode is how it was found
+        j.put('PMCV', _hex4(LASER_100), 'LD Power 100'); nap(3)
+        print('  NOTE: LD Power was %.0f and is now 100, until the settings are restored. The light can take 15 to 20 minutes to settle.' % ((_num(lc) - 109) / 1.1))
+    return LASER_100
 
 # ---------------------------------------------------------------- white calibration math
 def next_gains(P, W, g, p):
@@ -904,7 +915,7 @@ def cmd_baseline(a):
     prog('connect', detail=JVC_HOST)
     j = Jvc()
     try:
-        st = signal_back(j, projector_state(j)); check_picture(st); check_laser(S, st)
+        st = signal_back(j, projector_state(j)); check_picture(st)
         prog('setup')
         st = prepare(j, S, st, temp, 'baseline ' + a.pos, a.correction_ready)
         if a.pos == 'beam' and first and first['color_profile'] != st['color_profile']: raise JvcError('the screen was read in Color Profile %s, and this is %s. Read the screen again.' % tuple(PROFILES.get(c, c) for c in (first['color_profile'], st['color_profile'])))
@@ -1013,7 +1024,7 @@ def cmd_sweep(a):
     prog('connect', detail=JVC_HOST)
     j = Jvc(); m = None
     try:
-        st = signal_back(j, projector_state(j)); check_picture(st); check_laser(S, st)
+        st = signal_back(j, projector_state(j)); check_picture(st)
         st = prepare(j, S, st, temp, 'sweep', a.correction_ready, target=list(TARGET), correction=fit_id)
         m = Meter('beam')
         if fit.get('meter') and fit['meter'] != m.name:
