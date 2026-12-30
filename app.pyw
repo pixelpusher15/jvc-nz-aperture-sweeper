@@ -114,6 +114,18 @@ def dark_title(win):
     except Exception: pass
 
 
+def calm_resize(win):
+    """Tk has Windows repaint every control in full whenever anything changes size: about 100 ms a step while the window
+    is dragged. Each control redraws what it needs by itself, so turn that off (for this app only)"""
+    if os.name != 'nt': return
+    try:
+        import ctypes
+        u = ctypes.windll.user32; get, put = u.GetClassLongPtrW, u.SetClassLongPtrW
+        get.restype = ctypes.c_size_t; get.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        put.restype = ctypes.c_size_t; put.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        for h in (int(win.wm_frame(), 16), win.winfo_id()): put(h, -26, get(h, -26) & ~3)      # GCL_STYLE without CS_HREDRAW, CS_VREDRAW
+    except Exception: pass
+
 # ---------------------------------------------------------------- smooth rounded shapes (drawn large, then shrunk)
 _IMG = {}
 def _rgb(h): return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
@@ -124,6 +136,16 @@ def rimg(w, h, r, fill, outline=None, width=1):
         d.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=r * k, fill=_rgb(fill) + (255,),
                             outline=(_rgb(outline) + (255,)) if outline else None, width=width * k if outline else 0)
         _IMG[key] = ImageTk.PhotoImage(im.resize((w, h), Image.LANCZOS))
+    return _IMG[key]
+
+def corner_imgs(r, fill, outline):
+    """a rounded panel's corners: top left, top right, bottom left, bottom right"""
+    key = ('k', r, fill, outline)
+    if key not in _IMG:
+        k = 4; n = 2 * r + 2; im = Image.new('RGBA', (n * k, n * k), (0, 0, 0, 0))
+        ImageDraw.Draw(im).rounded_rectangle((0, 0, n * k - 1, n * k - 1), radius=r * k, fill=_rgb(fill) + (255,), outline=_rgb(outline) + (255,), width=k)
+        im = im.resize((n, n), Image.LANCZOS)
+        _IMG[key] = [ImageTk.PhotoImage(im.crop((x, y, x + r, y + r))) for y in (0, n - r) for x in (0, n - r)]
     return _IMG[key]
 
 def circle_img(state, size=26):
@@ -181,21 +203,17 @@ def icon_img(name, color, size=14):
     return _IMG[key]
 
 
-class RoundCard(tk.Canvas):
-    """a rounded panel; put widgets in .inner (background CARD). grow=True fills the height it is given"""
-    def __init__(self, parent, bg=BG, fill=CARD, radius=14, pad=16, grow=False, outline=LINE, width=None):
-        super().__init__(parent, bg=bg, highlightthickness=0, bd=0, height=40, **({'width': width} if width else {}))
-        self.fill, self.radius, self.pad, self.grow, self.outline = fill, radius, pad, grow, outline
-        self.inner = tk.Frame(self, bg=fill)
-        self.win = self.create_window(pad, pad, window=self.inner, anchor='nw')
-        self.bind('<Configure>', self._draw); self.inner.bind('<Configure>', self._fit)
-    def _fit(self, e=None):
-        if not self.grow: self.configure(height=self.inner.winfo_reqheight() + 2 * self.pad)
-    def _draw(self, e=None):
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 4 or h < 4: return
-        self.delete('bg'); self.create_image(0, 0, image=rimg(w, h, self.radius, self.fill, self.outline), anchor='nw', tags='bg'); self.tag_lower('bg')
-        self.itemconfigure(self.win, width=w - 2 * self.pad, **({'height': h - 2 * self.pad} if self.grow else {}))
+class RoundCard(tk.Frame):
+    """a rounded panel; put widgets in .inner (background CARD). A plain frame with four corner pictures and
+    four edge lines placed on it, so a resize only moves them: a canvas repainted everything, far too slowly"""
+    def __init__(self, parent, bg=BG, fill=CARD, radius=14, pad=16, outline=LINE):
+        super().__init__(parent, bg=fill); r = radius
+        for k in (dict(relwidth=1, height=1), dict(relwidth=1, height=1, rely=1, y=-1), dict(relheight=1, width=1), dict(relheight=1, width=1, relx=1, x=-1)):
+            tk.Frame(self, bg=outline).place(**k)
+        for i, im in enumerate(corner_imgs(r, fill, outline)):
+            right, low = i % 2, i // 2
+            tk.Label(self, image=im, bg=bg, bd=0, highlightthickness=0, padx=0, pady=0).place(relx=right, rely=low, x=-r * right, y=-r * low, width=r, height=r)
+        self.inner = tk.Frame(self, bg=fill); self.inner.pack(fill='both', expand=True, padx=pad, pady=pad)
 
 
 class RoundButton(tk.Canvas):
@@ -447,7 +465,7 @@ class Setup:
         r['icon'].delete('all'); r['icon'].create_image(0, 0, image=small_img({'active': 'spin', 'todo': 'todo'}.get(state, state), self.angle), anchor='nw')     # todo: not done yet, nothing wrong
         if text is not None: r['status'].configure(text=text, foreground={'done': GREEN, 'fail': AMBER, 'todo': SUB}.get(state, DIM))
         missing = [n for n, _ in self.ROWS if self.state.get(n) != 'done']
-        self.b_save.configure(text='Save' if missing else 'Save, all set')
+        self.b_save.configure(text='Save')
     def spin(self):
         if not self.d.winfo_exists(): return
         self.angle = (self.angle + 30) % 360
@@ -606,7 +624,7 @@ class App(tk.Tk):
         styles(self)
         try: self.iconbitmap(default=os.path.join(HERE, 'icon.ico'))
         except tk.TclError: pass
-        self.build(); dark_title(self); self.after(60, lambda: dark_title(self))
+        self.build(); self.update_idletasks(); calm_resize(self); dark_title(self); self.after(60, lambda: dark_title(self))
         self.load_settings(); self.refresh()
         self.after(100, self.pump); self.after(1000, self.tick); self.after(80, self.spin)
         if self.setup_missing(): self.after(400, lambda: self.open_settings(first=True))
@@ -615,7 +633,8 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ layout
     def build(self):
-        root = tk.Frame(self, bg=BG, padx=22, pady=18); root.pack(fill='both', expand=True)
+        root = tk.Frame(self, bg=BG, padx=22, pady=18); self.page = root; self.page_size = self.fit_job = None
+        self.bind('<Configure>', self.resized)
 
         head = tk.Frame(root, bg=BG); head.pack(fill='x', pady=(0, 16))
         t = tk.Frame(head, bg=BG); t.pack(side='left')
@@ -632,14 +651,9 @@ class App(tk.Tk):
         left = tk.Frame(body, bg=BG, width=450); left.pack(side='left', fill='y'); left.pack_propagate(False)
         right = tk.Frame(body, bg=BG); right.pack(side='left', fill='both', expand=True, padx=(16, 0))
 
-        sc = RoundCard(left, grow=True, pad=18); sc.pack(fill='both', expand=True); st = sc.inner
-        lab(st, 'LD POWER 100 SINCE', 'Card.Section.TLabel').pack(anchor='w')
-        r = tk.Frame(st, bg=CARD); r.pack(fill='x', pady=(6, 0))
-        self.v_since = tk.StringVar()
-        RoundEntry(r, self.v_since, width=170, font=(F, 11)).pack(side='left')
-        RoundButton(r, 'Now', lambda: self.v_since.set(dt.datetime.now().strftime('%Y-%m-%d %H:%M'))).pack(side='left', padx=8)
-        self.l_warm = lab(st, 'When LD Power was set to 100. Readings count after an hour.', 'Card.Dim.TLabel'); self.l_warm.pack(anchor='w', pady=(5, 0))
-        self.v_since.trace_add('write', lambda *_: self.update_pill())
+        sc = RoundCard(left, pad=18); sc.pack(fill='both', expand=True); st = sc.inner
+        lab(st, 'BEFORE YOU START', 'Card.Section.TLabel').pack(anchor='w')
+        lab(st, 'Set LD Power to 100 and let the projector run for 15 to 20 minutes.', 'Card.Hint.TLabel', wraplength=400, justify='left').pack(anchor='w', pady=(5, 0))
         tk.Frame(st, bg=LINE, height=1).pack(fill='x', pady=16)
 
         self.steps = {}
@@ -662,7 +676,7 @@ class App(tk.Tk):
         for v in (self.v_x, self.v_y): v.trace_add('write', lambda *_: self.match_white())
         w3 = tk.Frame(r, bg=CARD); w3.pack(fill='x', pady=(6, 0))
         lab(w3, 'Change gains in', 'Card.Hint.TLabel', width=14).pack(side='left')
-        self.v_mode = tk.StringVar(value='Custom1'); self.ready_modes = set(); self.offered = False
+        self.v_mode = tk.StringVar(value='Custom1'); self.ready_modes = set(); self.offered = False; self.asked_dynamic = self.dynamic_off = False
         Segmented(w3, list(MODES), self.v_mode).pack(side='left')
         w4 = tk.Frame(r, bg=CARD); w4.pack(fill='x', pady=(10, 0))
         self.b_sweep = RoundButton(w4, 'Run sweep', self.do_sweep); self.b_sweep.pack(side='left')
@@ -671,7 +685,7 @@ class App(tk.Tk):
         tiles = tk.Frame(right, bg=BG); tiles.pack(fill='x')
         self.tiles = {}
         for i, (k, cap) in enumerate((('done', 'APERTURES DONE'), ('c0', 'CONTRAST · OPEN'), ('c15', 'CONTRAST · CLOSED'), ('shift', 'DIFFUSER SHIFT'))):
-            c = RoundCard(tiles, width=60); c.pack(side='left', fill='x', expand=True, padx=(0 if i == 0 else 12, 0))
+            c = RoundCard(tiles); c.grid(row=0, column=i, sticky='nsew', padx=(0 if i == 0 else 12, 0)); tiles.columnconfigure(i, weight=1, uniform='tiles')
             lab(c.inner, cap, 'Card.Section.TLabel').pack(anchor='w')
             v = lab(c.inner, '—', font=(F, 20, 'bold')); v.pack(anchor='w', pady=(2, 0))
             n = lab(c.inner, '', 'Card.Dim.TLabel'); n.pack(anchor='w')
@@ -680,9 +694,9 @@ class App(tk.Tk):
         ch = RoundCard(right); ch.pack(fill='x', pady=(14, 0))
         lab(ch.inner, 'CONTRAST BY APERTURE', 'Card.Section.TLabel').pack(anchor='w')
         self.chart = tk.Canvas(ch.inner, height=200, bg=CARD, highlightthickness=0); self.chart.pack(fill='x', pady=(6, 0))
-        self.chart.bind('<Configure>', lambda e: self.draw_chart())
+        self.chart_job = None; self.chart.bind('<Configure>', self.chart_soon)
 
-        rc = RoundCard(right, grow=True); rc.pack(fill='both', expand=True, pady=(14, 0))
+        rc = RoundCard(right); rc.pack(fill='both', expand=True, pady=(14, 0))
         self.v_tab = tk.StringVar(value='Apertures')
         Segmented(rc.inner, ['Apertures', 'Activity'], self.v_tab, command=self.show_tab).pack(anchor='w', pady=(0, 10))
         self.tab1 = tk.Frame(rc.inner, bg=CARD); self.tab2 = tk.Frame(rc.inner, bg=CARD)
@@ -693,13 +707,21 @@ class App(tk.Tk):
         self.tv.tag_configure('odd', background='#1a2029'); self.tv.tag_configure('todo', foreground=DIM)
         sb1 = ttk.Scrollbar(self.tab1, command=self.tv.yview); self.tv.configure(yscrollcommand=sb1.set)
         self.tv.pack(side='left', fill='both', expand=True); sb1.pack(side='left', fill='y')
-        lf = RoundCard(self.tab2, bg=CARD, fill=FIELD, radius=10, pad=10, grow=True, outline=FIELD); lf.pack(fill='both', expand=True)
+        lf = RoundCard(self.tab2, bg=CARD, fill=FIELD, radius=10, pad=10, outline=FIELD); lf.pack(fill='both', expand=True)
         self.log = tk.Text(lf.inner, wrap='word', font=('Cascadia Mono', 9), relief='flat', bg=FIELD, fg='#c9d1d9', insertbackground=INK,
                            state='disabled', highlightthickness=0, bd=0)
         for tag, col in (('cmd', ACCENT), ('err', RED), ('warn', AMBER), ('ok', GREEN)): self.log.tag_configure(tag, foreground=col)
         sb2 = ttk.Scrollbar(lf.inner, command=self.log.yview); self.log.configure(yscrollcommand=sb2.set)
         self.log.pack(side='left', fill='both', expand=True); sb2.pack(side='left', fill='y')
         self.show_tab('Apertures')
+
+    def resized(self, e):
+        """lay out what is in the window at most once per few moves of its edge, so the edge keeps up with the mouse"""
+        if e.widget is self and (e.width, e.height) != self.page_size and not self.fit_job: self.fit_job = self.after(15 if self.page_size else 0, self.fit_page)
+
+    def fit_page(self):
+        self.fit_job = None; self.page_size = w, h = self.winfo_width(), self.winfo_height()
+        self.page.place(x=0, y=0, width=w, height=h)
 
     def show_tab(self, name):
         self.v_tab.set(name)
@@ -898,7 +920,7 @@ class App(tk.Tk):
         if self.stopped:
             if step: self.steps[step].finish(False)
             self.refresh()
-            if sweeper.found_pending(): self.run(['restore'])
+            if sweeper.found_pending(): self.dynamic_off = False; self.run(['restore'])
             return
         if code == 0:
             if step and self.proj and self.proj[0] != 'ok': self.proj = None        # it answers again
@@ -910,6 +932,8 @@ class App(tk.Tk):
         if 'NEEDS PASSWORD' in err:
             self.refresh(); self.ask_password(then=retry); return
         if step: self.steps[step].finish(False)
+        if 'Dynamic Control is on' in err:
+            self.proj = ('warn', 'Dynamic Control is on.'); self.refresh(); self.offer_dynamic(retry); return
         self.trouble(kind, err)
         if self.quiet: return
         if 'SET CORRECTION' in err:
@@ -966,10 +990,26 @@ class App(tk.Tk):
             warn = [l.split('WARNING: ', 1)[1] for l in info if 'WARNING' in l]
             self.proj = ('warn', ' '.join(warn)) if warn else ('ok', info[0].split(' (')[0] if info else 'projector')
             self.offer_later()
+            if 'Dynamic Control is on' in ' '.join(warn) and not (quiet and self.asked_dynamic) and not self.left_over():
+                self.after(200, self.offer_dynamic)
         self.run(['check'], done, quiet=quiet)
 
+    def offer_dynamic(self, then=None):
+        """turn Dynamic Control off, then go on with what was asked for"""
+        if self.busy: return
+        self.asked_dynamic = True
+        if not self.dialog('Turn off Dynamic Control?', 'It dims the laser on black, so contrast would read far too high.\n\n'
+                           'The app turns it back on when the sweep is finished or when you close the app.', ('Not now', 'Turn it off'), 'warn'): return
+        def off(): self.dynamic_off = True; self.proj = None; (then or (lambda: self.check(quiet=True)))()
+        self.run(['dynamic-off'], off)
+
+    def left_over(self):
+        """the note of a run that was cut off (not Dynamic Control, turned off here and wanted off)"""
+        f = sweeper.found_pending()
+        return f if f and ('aperture' in f or not self.dynamic_off) else None
+
     def offer_later(self):
-        if (sweeper.found_pending() or sweeper.found_moved()) and not self.offered: self.offered = True; self.after(200, self.offer_restore)
+        if (self.left_over() or sweeper.found_moved()) and not self.offered: self.offered = True; self.after(200, self.offer_restore)
 
     def same_projector(self):
         """a run was cut off at another address: is it this projector? False only if that is left open"""
@@ -983,32 +1023,23 @@ class App(tk.Tk):
     def offer_restore(self):
         """an earlier run was cut off before the projector was put back"""
         if self.busy or not self.same_projector(): return
-        f = sweeper.found_pending()
-        if f and self.dialog('Restore the projector\'s settings?', 'A run on %s did not finish, so the projector still has the settings it was measuring with.' % f['t'][:16],
+        f = self.left_over()
+        if f and self.dialog('Restore the projector\'s settings?', 'A run on %s did not finish, so the projector still has %s.' % (f['t'][:16], 'the settings it was measuring with' if 'aperture' in f else 'Dynamic Control off'),
                                                ('Not now', 'Restore'), 'warn'): self.do_restore()
 
-    def since_ok(self):
-        since = self.v_since.get().strip()
-        try: dt.datetime.strptime(since, '%Y-%m-%d %H:%M'); return since
-        except ValueError:
-            self.dialog('LD Power 100 since', 'Enter when LD Power was set to 100 at the top of the steps, like 2026-12-29 18:30, or press Now there.')
-            return None
-
     def session_cmds(self, new_if):
-        """start a session when needed, and keep its LD Power time in step with the box"""
-        S = self.session(); since = self.v_since.get().strip()
-        if new_if(S): return [['new', dt.datetime.now().strftime('%Y-%m-%d_%H%M%S'), '--ld100-since', since]]
-        return [['since', since]] if S.get('ld100_since') != since else []
+        """start a session when needed"""
+        return [['new', dt.datetime.now().strftime('%Y-%m-%d_%H%M%S')]] if new_if(self.session()) else []
 
     def place(self, text):
-        return self.warm_ok() and self.dialog('Place the meter', text, ('Cancel', 'Measure'))
+        return self.dialog('Place the meter', text, ('Cancel', 'Measure'))
 
     def do_screen(self):
-        if not self.set_up() or not self.since_ok() or not self.place('Put the meter on its stand facing the screen, aimed at the middle of the white window.'): return
+        if not self.set_up() or not self.place('Put the meter on its stand facing the screen, aimed at the middle of the white window.'): return
         self.chain(self.session_cmds(lambda S: not S or S.get('sweep')) + [['baseline', '--pos', 'screen']], step=1)
 
     def do_beam(self):
-        if not self.set_up() or not self.since_ok() or not self.place('Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and '
+        if not self.set_up() or not self.place('Put the meter in the beam facing the lens, with the diffuser over the sensor, inside the white window and '
                                                  'not right at the lens.\n\nLeave it there until the sweep is finished.'): return
         self.chain(self.session_cmds(lambda S: not S) + [['baseline', '--pos', 'beam'], ['fit']], step=2)
 
@@ -1018,8 +1049,10 @@ class App(tk.Tk):
             x, y = float(self.v_x.get()), float(self.v_y.get()); assert 0.2 < x < 0.5 and 0.2 < y < 0.5
         except (ValueError, AssertionError):
             self.dialog('Target white', 'The target white is two numbers, x and y, like 0.3127 and 0.3290 for D65.'); return
-        if not self.since_ok() or not self.warm_ok(): return
         def done():
+            if sweeper.found_pending(): self.dynamic_off = False; self.run(['restore'], finished)      # Dynamic Control back on
+            else: finished()
+        def finished():
             if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector has its own settings back.'
                            % sweeper.target_name([x, y]), ('Close', 'Open report')):
                 self.open_report()
@@ -1027,7 +1060,8 @@ class App(tk.Tk):
                    [['sweep', '--mode', MODES[self.v_mode.get()], '--white', '%.4f,%.4f' % (x, y)] +
                     (['--correction-ready'] if self.v_mode.get() in self.ready_modes else []), ['report']], done, step=3)
 
-    def do_restore(self): self.run(['restore'])
+    def do_restore(self):
+        self.dynamic_off = False; self.run(['restore'], lambda: self.check(quiet=True))
 
     def open_report(self):
         S = self.session()
@@ -1045,40 +1079,20 @@ class App(tk.Tk):
             return S if S.get('ccss') == sweeper.ccss_name() else None     # made with another correction file: a new session
         except (OSError, ValueError): return None
 
-    def recent(self, S):
-        """measured in the last few hours: the LD Power time from then can still hold"""
-        t = S['readings'][-1]['t'] if S.get('readings') else S.get('created', '')
-        try: return (dt.datetime.now() - dt.datetime.strptime(t, '%Y-%m-%d %H:%M:%S')).total_seconds() < 3 * 3600
-        except ValueError: return False
-
-    def warm_min(self, S):
-        try: return (dt.datetime.now() - dt.datetime.strptime(S['ld100_since'], '%Y-%m-%d %H:%M')).total_seconds() / 60
-        except (KeyError, ValueError, TypeError): return None
-
-    def warm_ok(self):
-        m = self.warm_min({'ld100_since': self.v_since.get().strip()})
-        if m is not None and m < sweeper.WARM_MIN:
-            return self.dialog('Still warming up', 'LD Power has been at 100 for %d minutes. Readings count after %d.' % (m, sweeper.WARM_MIN),
-                               ('Wait', 'Measure anyway'), 'warn')
-        return True
-
     def tick(self):
         self.update_pill(); self.after(30000, self.tick)
 
     def update_pill(self):
-        m = self.warm_min({'ld100_since': self.v_since.get().strip()}); p = self.proj
+        p = self.proj
         gone = self.setup_missing()
         if gone: text, fg, bg = 'Finish setting up', AMBER, '#3a2c17'
         elif self.busy and not self.quiet: text, fg, bg = 'Measuring…', '#9cc5f5', ACCENT_D
         elif self.busy: text, fg, bg = 'Checking the projector…', SUB, BTN
         elif p and p[0] == 'err': text, fg, bg = p[2], RED, '#3a1d20'
-        elif m is None: text, fg, bg = 'Enter the LD Power time', SUB, BTN
-        elif m < sweeper.WARM_MIN: text, fg, bg = 'Warming up · %d min to go' % (sweeper.WARM_MIN - m), AMBER, '#3a2c17'
-        else: text, fg, bg = 'Ready · LD 100 for %d min' % m, GREEN, '#173a20'
+        elif p and p[0] == 'warn': text, fg, bg = 'Needs a look · check again', AMBER, '#3a2c17'
+        elif p: text, fg, bg = 'Ready', GREEN, '#173a20'
+        else: text, fg, bg = 'Check the projector', SUB, BTN
         self.pill.configure(text=text, colors=(bg, bg, fg))
-        if m is not None and hasattr(self, 'l_warm'):
-            self.l_warm.configure(text=('%d min at LD Power 100: ready to measure' % m) if m >= sweeper.WARM_MIN else
-                                  ('%d min at LD Power 100: readings count in %d min' % (m, sweeper.WARM_MIN - m)), foreground=GREEN if m >= sweeper.WARM_MIN else AMBER)
 
     def refresh(self):
         S = self.session() or {}
@@ -1089,7 +1103,6 @@ class App(tk.Tk):
         p = self.proj
         sub = {'ok': ('%s · connected' % (p or ('', ''))[1], GREEN), 'warn': ('⚠ ' + (p or ('', ''))[1], AMBER), 'err': ((p or ('', ''))[1].split('. ')[0][:80], RED)}.get((p or [None])[0])
         self.l_sub.configure(text=sub[0] if sub else 'Diffuser correction, white calibration and contrast at every lens aperture', foreground=sub[1] if sub else SUB)
-        if has and not self.v_since.get() and self.recent(S): self.v_since.set(S.get('ld100_since', ''))
         done = {1: 'screen' in B, 2: 'beam' in B and bool(S.get('fit')), 3: len(F) == len(APS)}
         able = {1: True, 2: 'screen' in B, 3: fitted}
         btns = {1: self.b_screen, 2: self.b_beam, 3: self.b_sweep}
@@ -1128,7 +1141,15 @@ class App(tk.Tk):
             else: self.tv.insert('', 'end', tags=tags + ['todo'], values=(ap, '', '', '', '', ''))
         self.F = F; self.draw_chart(); self.update_pill()
 
+    def chart_soon(self, e=None):
+        """once per resize step, and not for a change in height alone"""
+        if e and e.width == getattr(self, 'chart_w', None): return
+        self.chart_w = e.width
+        if self.chart_job: self.after_cancel(self.chart_job)
+        self.chart_job = self.after_idle(self.draw_chart)
+
     def draw_chart(self):
+        self.chart_job = None
         c = self.chart; c.delete('all'); D = getattr(self, 'F', {})
         w, h = max(c.winfo_width(), 300), int(c['height']); L, R, T, B = 64, 16, 14, 28
         X = lambda i: L + i * (w - L - R) / (len(APS) - 1)

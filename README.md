@@ -30,7 +30,7 @@ colorimeter such as the i1 Display Pro. Download this folder and double-click `S
 
 Each line turns green when it is ready. *Settings* opens the same window later.
 
-**Measuring.** Enter when LD Power was set to 100, then three steps:
+**Measuring.** Set LD Power to 100, let the projector run for 15 to 20 minutes, then three steps:
 
 1. **Meter on the screen**: press Measure.
 2. **Meter in the beam**, diffuser on: press Measure. The diffuser correction is made from these two.
@@ -114,11 +114,11 @@ It never touches the laser current and saves nothing to the projector's calibrat
 
 ## Before a run
 
-- Projector on and at **LD Power 100 for over an hour**. This matters most for the two baselines,
-  because they are compared with each other. The tool warns if fewer minutes have passed, and if the
-  laser current changes during a session.
-- Picture mode Natural, Color Profile BT.709, gamma 2.4, Dynamic Control off. `check` shows them. The
-  tool won't measure with Dynamic Control on or without a signal.
+- Projector at **LD Power 100**, and on for 15 to 20 minutes (recommended). The tool says so if the
+  light is still changing during a baseline, or if the laser current changes during a session.
+- Picture mode Natural, Color Profile BT.709, gamma 2.4, Dynamic Control off. `check` shows them. If
+  Dynamic Control is on, the app offers to turn it off, and turns it back on when the sweep is finished
+  or you close the app. The tool won't measure without a signal.
 - Receiver on input **PGen**.
 - AutoCal and HCFR closed: either one holds the meter.
 - **Home Assistant's JVC integration off** (or any other controller): the projector takes one
@@ -152,7 +152,7 @@ says how; on the command line, add `--correction-ready` once it is set). You the
 
 ## Time
 
-After the hour of warm-up: about a minute for each baseline, one meter move, then about 45 seconds per
+About a minute for each baseline, one meter move, then about 45 seconds per
 aperture. About 15 to 20 minutes in all.
 
 ## Commands
@@ -163,7 +163,8 @@ is installed; `report.html` opens in any browser.
 | Command | What it does |
 |---|---|
 | `check [--meter screen\|beam]` | Projector settings, pattern generator, meter files; with `--meter`, one white reading |
-| `new NAME --ld100-since "2026-12-29 18:30"` | Starts a session |
+| `new NAME` | Starts a session |
+| `dynamic-off` | Turns Dynamic Control off until `restore` |
 | `baseline --pos screen` | Screen baseline |
 | `baseline --pos beam` | Beam baseline |
 | `fit` | The diffuser correction, with how far the diffuser moves each color |
