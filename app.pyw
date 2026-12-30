@@ -114,6 +114,17 @@ def dark_title(win):
     except Exception: pass
 
 
+def desktop(win):
+    """x, y, width, height of the desktop without the taskbar"""
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            r = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0): return r.left, r.top, r.right - r.left, r.bottom - r.top     # SPI_GETWORKAREA
+        except Exception: pass
+    return 0, 0, win.winfo_screenwidth(), win.winfo_screenheight() - 60
+
 def calm_resize(win):
     """Tk has Windows repaint every control in full whenever anything changes size: about 100 ms a step while the window
     is dragged. Each control redraws what it needs by itself, so turn that off (for this app only)"""
@@ -618,7 +629,9 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('JVC NZ Aperture Sweeper'); self.configure(bg=BG)
-        self.geometry('1280x930'); self.minsize(1120, 860)
+        x, y, w, h = desktop(self); fw, fh = 16, 40             # what the window's own frame and title bar add
+        W, H = min(1280, w - fw), min(930, h - fh); self.minsize(min(1120, W), min(830, H))
+        self.geometry('%dx%d+%d+%d' % (W, H, x + (w - W - fw) // 2, y + (h - H - fh) // 2))
         self.proc = None; self.q = queue.Queue(); self.busy = False; self.after_run = None; self.stopped = False; self.running = None
         self.quiet = False; self.pending = None; self.proj = None; self.shown = None; self.angle = 0; self.ap_times = []
         styles(self)
@@ -765,7 +778,9 @@ class App(tk.Tk):
     def place_over(self, d):
         d.update_idletasks()
         x = self.winfo_rootx() + (self.winfo_width() - d.winfo_reqwidth()) // 2; y = self.winfo_rooty() + (self.winfo_height() - d.winfo_reqheight()) // 3
-        d.geometry('+%d+%d' % (max(x, 0), max(y, 0)))
+        dx, dy, dw, dh = desktop(self)
+        if dx <= self.winfo_rootx() < dx + dw: y = min(y, dy + dh - d.winfo_reqheight() - 40)      # above the taskbar (another screen: leave it)
+        d.geometry('+%d+%d' % (x, max(y, 0)))
 
     # ------------------------------------------------------------ settings and password
     def load_settings(self):
