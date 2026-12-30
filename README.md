@@ -186,10 +186,11 @@ so they show close to its own gamut.
 
 ## The gain mode
 
-High Bright is the projector's own white, with nothing taken away, but it has no gains. By JVC's
-specification only Custom1 and Custom2 (and the HDR color temperatures) do. So the sweep uses one of
-those two, sets its Correction to High Bright and its gains to 0, and works down from there. No other
-mode's gains are touched. As a check, the first white is compared with High Bright's from the baseline.
+The color temperature High Bright can carry adjustments of its own, so it is not a clean start. A custom
+mode with its Correction at High Bright and its gains and offsets at 0 is: that is the projector's white
+with nothing taken away. Both baselines and the sweep start there, in the one mode you choose (Custom1 or
+Custom2), and no other mode's gains are touched. As a check, the sweep's first white is compared with the
+one from the baseline.
 
 Some projectors may not say what a custom mode's Correction is. The tool then leaves it alone, because it
 couldn't put it back, and asks you to set it to High Bright in the projector's menu (in the app, a box
