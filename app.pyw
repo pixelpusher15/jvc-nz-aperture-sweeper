@@ -93,7 +93,7 @@ SUBS = {
         ('read', 'Read white, red, green and blue, twice'), ('restore', 'Restore the projector\'s settings'),
         ('fit', 'Make the diffuser correction')],
     3: [('connect', 'Connect to the projector'), ('gaintest', 'Set the gain mode to High Bright, gains at 0'),
-        ('aperture', 'Calibrate white and measure contrast'), ('restore', 'Restore the projector\'s settings'),
+        ('aperture', 'Calibrate white, measure contrast, brightness and gamut'), ('restore', 'Restore the projector\'s settings'),
         ('report', 'Make the report')],
 }
 
@@ -676,7 +676,7 @@ class App(tk.Tk):
         self.b_screen = RoundButton(r, 'Measure', self.do_screen); self.b_screen.pack(side='left')
         r = step(2, 'Meter in the beam', 'Facing the lens with the diffuser on. The diffuser correction is made from these two readings. Leave the meter there.')
         self.b_beam = RoundButton(r, 'Measure', self.do_beam); self.b_beam.pack(side='left')
-        r = step(3, 'Sweep every aperture', 'White calibrated and contrast measured at each one, about 45 seconds apiece. The report is made at the end.')
+        r = step(3, 'Sweep every aperture', 'White calibrated and contrast measured at each one, about a minute apiece. The report is made at the end.')
         w1 = tk.Frame(r, bg=CARD); w1.pack(fill='x')
         lab(w1, 'Target white', 'Card.Hint.TLabel', width=14).pack(side='left')
         self.v_wname = tk.StringVar(value='D65')
@@ -705,7 +705,8 @@ class App(tk.Tk):
             self.tiles[k] = (v, n)
 
         ch = RoundCard(right); ch.pack(fill='x', pady=(14, 0))
-        lab(ch.inner, 'CONTRAST BY APERTURE', 'Card.Section.TLabel').pack(anchor='w')
+        self.v_chart = tk.StringVar(value='Contrast by aperture')
+        Segmented(ch.inner, ['Contrast by aperture', 'Contrast against brightness'], self.v_chart, command=lambda n: self.draw_chart()).pack(anchor='w')
         self.chart = tk.Canvas(ch.inner, height=200, bg=CARD, highlightthickness=0); self.chart.pack(fill='x', pady=(6, 0))
         self.chart_job = None; self.chart.bind('<Configure>', self.chart_soon)
 
@@ -715,7 +716,7 @@ class App(tk.Tk):
         self.tab1 = tk.Frame(rc.inner, bg=CARD); self.tab2 = tk.Frame(rc.inner, bg=CARD)
         cols = ('ap', 'gains', 'err', 'con', 'light', 'status')
         self.tv = ttk.Treeview(self.tab1, columns=cols, show='headings')
-        for c, h, w in zip(cols, ('APERTURE', 'GAINS R · G · B', 'WHITE ERROR', 'CONTRAST', 'LIGHT', 'STATUS'), (80, 130, 120, 110, 70, 200)):
+        for c, h, w in zip(cols, ('APERTURE', 'GAINS R · G · B', 'WHITE ERROR', 'CONTRAST', 'ON SCREEN', 'STATUS'), (80, 130, 120, 110, 90, 190)):
             self.tv.heading(c, text=h, anchor='center' if c != 'status' else 'w'); self.tv.column(c, width=w, anchor='center' if c != 'status' else 'w')
         self.tv.tag_configure('odd', background='#1a2029'); self.tv.tag_configure('todo', foreground=DIM)
         sb1 = ttk.Scrollbar(self.tab1, command=self.tv.yview); self.tv.configure(yscrollcommand=sb1.set)
@@ -1128,10 +1129,10 @@ class App(tk.Tk):
             st.set('run' if self.running == n else 'done' if done[n] else 'ready' if able[n] else 'locked')
             st.show_hint(not (done[n] and self.shown and self.shown != n))     # room for the running step's list
             btns[n].configure(state='normal' if able[n] and not busy else 'disabled', kind='primary' if n == nxt else 'secondary')
-        if S.get('fit'): self.l_corr.configure(text='Uses the diffuser correction made in this session.')
+        if S.get('fit'): self.l_corr.configure(text='{:,.0f} lux at the meter = {:.0f} nits on screen.'.format(S['fit']['lux'], S['fit']['nits']) if S['fit'].get('nits') else 'Uses the diffuser correction made in this session.')
         elif shared:
             made = shared.get('made', '')[:16]
-            self.l_corr.configure(text='Uses the saved diffuser correction from %s.' % made)
+            self.l_corr.configure(text='Uses the saved correction from %s. For nits on screen, do steps 1 and 2 first.' % made)
         else: self.l_corr.configure(text='Needs step 2 first.' if 'screen' in B else 'Needs steps 1 and 2 first.')
         self.b_open.configure(state='normal' if report and not busy else 'disabled')
         self.b_restore.configure(state='normal' if sweeper.found_pending() and not busy else 'disabled')
@@ -1140,8 +1141,8 @@ class App(tk.Tk):
         tile = lambda k, v, n='': (self.tiles[k][0].configure(text=v), self.tiles[k][1].configure(text=n))
         tn = sweeper.target_name(S.get('target') or sweeper.D65)
         tile('done', '%d / %d' % (len(F), len(APS)), ('calibrated to %s' % tn) if F else 'after the sweep')
-        tile('c0', '{:,}:1'.format(f0['contrast']) if f0 and f0['contrast'] else '—', 'aperture 0')
-        tile('c15', '{:,}:1'.format(fl['contrast']) if fl and fl['contrast'] else '—', 'aperture %d' % APS[-1])
+        tile('c0', '{:,}:1'.format(f0['contrast']) if f0 and f0['contrast'] else '—', 'aperture 0' + (' · %.0f nits' % f0['nits'] if f0 and f0.get('nits') else ''))
+        tile('c15', '{:,}:1'.format(fl['contrast']) if fl and fl['contrast'] else '—', 'aperture %d' % APS[-1] + (' · %.0f nits' % fl['nits'] if fl and fl.get('nits') else ''))
         if S.get('fit'):
             m = max(S['fit']['check'], key=lambda r: r['diffuser_shift_dE'])
             tile('shift', '%.1f → 0' % m['diffuser_shift_dE'], 'largest, on %s (dE ITP)' % m['color'])
@@ -1152,7 +1153,7 @@ class App(tk.Tk):
             f = F.get(str(ap)); tags = ['odd'] if i % 2 else []
             if f: self.tv.insert('', 'end', tags=tags, values=(ap, ' · '.join(map(str, f['gains'])), '%.2f → %.2f' % (f['dE_start'], f['white_dE']),
                                                               '{:,}:1'.format(f['contrast']) if f['contrast'] else '—',
-                                                              '%.0f%%' % (100 * f['W'][1] / w0) if w0 else '', f['status']))
+                                                              '%.0f nits' % f['nits'] if f.get('nits') else '%.0f%%' % (100 * f['W'][1] / w0) if w0 else '', f['status']))
             else: self.tv.insert('', 'end', tags=tags + ['todo'], values=(ap, '', '', '', '', ''))
         self.F = F; self.draw_chart(); self.update_pill()
 
@@ -1168,6 +1169,7 @@ class App(tk.Tk):
         c = self.chart; c.delete('all'); D = getattr(self, 'F', {})
         w, h = max(c.winfo_width(), 300), int(c['height']); L, R, T, B = 64, 16, 14, 28
         X = lambda i: L + i * (w - L - R) / (len(APS) - 1)
+        if self.v_chart.get() != 'Contrast by aperture': return self.draw_trade(c, D, w, h)
         for i, ap in enumerate(APS): c.create_text(X(i), h - 10, text=str(ap), fill=DIM, font=(F, 9))
         pts = [(i, D[str(ap)]['contrast']) for i, ap in enumerate(APS) if str(ap) in D and D[str(ap)]['contrast']]
         if not pts:
@@ -1185,6 +1187,24 @@ class App(tk.Tk):
             c.create_line(*[q for p in xy for q in p], fill=ACCENT, width=3, capstyle='round', joinstyle='round')
         for x, y in xy: c.create_image(x, y, image=small_dot(), anchor='center')
         x, y = xy[-1]; c.create_text(x, y - 14, text='{:,}'.format(pts[-1][1]), fill=INK, font=(F, 9, 'bold'), anchor='s' if x < w - 60 else 'se')
+
+    def draw_trade(self, c, D, w, h):
+        """a dot per aperture: how much light each step down costs, and what it gives in contrast"""
+        L, R, T, B = 64, 30, 22, 28; got = [(ap, D[str(ap)]) for ap in APS if str(ap) in D and D[str(ap)]['contrast']]
+        nits = bool(got) and all(f.get('nits') for _, f in got); y0 = D['0']['W'][1] if '0' in D else None
+        pts = [(ap, f['nits'] if nits else 100 * f['W'][1] / y0, f['contrast']) for ap, f in got] if nits or y0 else []
+        if not pts:
+            c.create_line(L, h - B, w - R, h - B, fill=LINE)
+            c.create_text((L + w - R) / 2, (h - B) / 2, text='Brightness on screen and contrast show here as each aperture is done', fill=DIM, font=(F, 10)); return
+        def scale(hi, n):
+            e = 10 ** math.floor(math.log10(hi)); s = next(m * e for m in (1, 2, 2.5, 5, 10) if hi / (m * e) <= n); return s * math.ceil(hi / s), s
+        ty, sy = scale(max(p[2] for p in pts) * 1.15, 4); tx = max(p[1] for p in pts) * 1.04
+        e = 10 ** math.floor(math.log10(tx)) / 10; sx = next(m * e for m in (1, 2, 5, 10, 20, 50) if tx / (m * e) <= 8)
+        X = lambda v: L + v / tx * (w - L - R); Y = lambda v: T + (ty - v) / ty * (h - T - B)
+        for k in range(round(ty / sy) + 1): c.create_line(L, Y(k * sy), w - R, Y(k * sy), fill=LINE if k else '#3a424e'); c.create_text(L - 10, Y(k * sy), text='{:,.0f}'.format(k * sy), fill=DIM, anchor='e', font=(F, 9))
+        for k in range(math.ceil(tx / sx)): c.create_text(X(k * sx), h - 10, text=('%g nits' if nits else '%g%%') % (k * sx), fill=DIM, font=(F, 9))
+        if len(pts) > 1: c.create_line(*[q for _, b, v in pts for q in (X(b), Y(v))], fill=ACCENT, width=3, capstyle='round', joinstyle='round')
+        for ap, b, v in pts: c.create_image(X(b), Y(v), image=small_dot(), anchor='center'); c.create_text(X(b), Y(v) - 13, text=str(ap), fill=INK, font=(F, 9, 'bold'))
 
     def say(self, text, tag=None):
         self.log.configure(state='normal'); self.log.insert('end', text + '\n', tag or ()); self.log.see('end'); self.log.configure(state='disabled')

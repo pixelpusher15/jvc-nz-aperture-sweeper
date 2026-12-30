@@ -96,7 +96,8 @@ Any setting can also be given as an environment variable: `SWEEP_` and the name 
      stays at 0, because the gains only go down)
    - sets those gains and reads white again to check them, until white is within dE 0.5 (ITP),
      usually in 1 or 2 rounds
-   - reads black twice and white once more: contrast is the 10% white window against a full black
+   - reads black twice, white once more, then red, green and blue (to see whether the aperture moves
+     the gamut): contrast is the 10% white window against a full black
      screen, and the last white shows whether the picture moved meanwhile
 
    At the first aperture it also reads red, green and blue once in the sweep's color temperature. The
@@ -130,6 +131,32 @@ It never touches the laser current and saves nothing to the projector's calibrat
   later refuses it, the tool asks again and replaces it. `password` enters or changes it on its own;
   `password --forget` removes it.
 
+## Brightness on screen
+
+The screen baseline reads nits (cd/m2) and the beam baseline reads lux from the same white, so their
+ratio turns any later lux into nits on that screen: if 3,000 lux goes with 200 nits, 1,500 lux is 100.
+The nits at each aperture are estimates made that way. They hold while the meter, zoom and screen stay
+as they were for the two baselines. With a correction saved from an earlier session the meter has been
+moved since, so nits are left out and light is shown as a share of aperture 0. Contrast is the
+projector's own: light in the room lowers it on the screen.
+
+*Contrast against brightness* (in the app and the report) puts one dot per aperture, to pick the
+balance you like.
+
+## What is saved
+
+Each session has a folder in `sessions`. Nothing in it is ever deleted by the tool.
+
+| File | What is in it |
+|---|---|
+| `measurements.jsonl` | Every single reading, saved the moment it is taken: raw and corrected XYZ, lux or nits, the meter's own output, pattern, aperture, gains, color temperature, picture settings |
+| `measurements.csv` | The same for a spreadsheet, updated when a step ends |
+| `results.csv` | One line per aperture: contrast, nits, lux, gains, white error, and the red, green and blue points |
+| `session.json` | Everything the app itself needs |
+
+The red, green and blue readings go through the Color Profile in use. To see what the aperture does to
+the projector's own gamut, sweep with Color Profile Off.
+
 ## Placing the meter
 
 - **Screen:** on its stand facing the screen, aimed at the middle of the 10% window, as for HCFR.
@@ -152,8 +179,8 @@ says how; on the command line, add `--correction-ready` once it is set). You the
 
 ## Time
 
-About a minute for each baseline, one meter move, then about 45 seconds per
-aperture. About 15 to 20 minutes in all.
+About a minute for each baseline, one meter move, then about a minute per
+aperture. About 20 minutes in all.
 
 ## Commands
 

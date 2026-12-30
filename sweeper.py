@@ -493,7 +493,7 @@ class MeterError(RuntimeError): pass
 class Meter:
     """one spotread session for many readings"""
     def __init__(self, pos):
-        self.pos = pos; self.name = 'simulated meter'
+        self.pos = pos; self.name = 'simulated meter'; self.said = None
         if SIM: return
         if not NO_CCSS: need(CCSS, 'the correction file for your projector ("ccss"; "none" for no correction)')
         if not SPOTREAD or not os.path.exists(SPOTREAD): raise MeterError('ArgyllCMS was not found. Get it at %s, or choose its spotread in Settings.' % ARGYLL_URL)
@@ -534,7 +534,8 @@ class Meter:
         self.p.stdin.write(b'\n'); self.p.stdin.flush()
         o = self._wait(r'XYZ:\s*[-\d.]+\s+[-\d.]+\s+[-\d.]+[^\n]*\n', 90)
         m = re.search(r'XYZ:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)', o)
-        self._wait(r'any other key to take a reading', 30)
+        o += self._wait(r'any other key to take a reading', 30)
+        self.said = ' | '.join(l.strip() for l in o.splitlines() if re.search(r'XYZ|Ambient|CCT|temperature', l))
         return [float(x) for x in m.groups()]
     def close(self):
         if SIM: return
@@ -563,6 +564,37 @@ def save(S):
     swap(tmp, p)
 def gstr(g): return ','.join(map(str, g)) if g is not None else 'none'
 
+# Every reading goes to measurements.jsonl in the session's folder the moment it is taken, so Stop or a crash loses
+# none. measurements.csv is the same for a spreadsheet, written when a step ends.
+RUN = {}        # what stays the same during a run: the projector's settings, the correction in use, ...
+def _log_file(S): return os.path.join(SESS_DIR, S['name'], 'measurements.jsonl')
+def begin_run(S, step, st, **more):
+    RUN.clear(); RUN.update(run='%s %s' % (now(), step), model=S.get('model'), ccss=S.get('ccss'), window=S.get('window'), sim=SIM, **more,
+                            **{k: st.get(k) for k in ('picture_mode', 'color_profile', 'gamma', 'dynamic_control', 'laser_current')})
+def log_reading(S, r):
+    p = _log_file(S); new = not os.path.exists(p)
+    with open(p, 'a', encoding='utf8') as f:
+        if new:
+            for old in S['readings']: f.write(json.dumps(dict(old, unit='lux' if old.get('pos') == 'beam' else 'cd/m2')) + '\n')      # from before there was a log
+        f.write(json.dumps(dict(r, **RUN)) + '\n'); f.flush(); os.fsync(f.fileno())
+def log_csv(S):
+    p = _log_file(S)
+    if not os.path.exists(p): return
+    import csv
+    with open(p, encoding='utf8') as f: rows = [json.loads(l) for l in f if l.strip()]
+    flat = []
+    for r in rows:
+        r = dict(r); X, C, g = r.pop('xyz', None) or [None] * 3, r.pop('xyz_screen', None) or [None] * 3, r.pop('gains', None) or [None] * 3
+        ok = X[0] is not None and sum(X) > 0; x, y = xy(X) if ok else (None, None); t = r.pop('target', None) or [None, None]
+        flat.append(dict(time=r.pop('t', None), step=r.pop('step', None), position=r.pop('pos', None), aperture=r.pop('ap', None), pattern=r.pop('pattern', None), unit=r.pop('unit', None),
+                         X=X[0], Y=X[1], Z=X[2], x=x and round(x, 5), y=y and round(y, 5), screen_X=C[0], screen_Y=C[1], screen_Z=C[2],
+                         gain_red=g[0], gain_green=g[1], gain_blue=g[2], target_x=t[0], target_y=t[1], **r))
+    cols = list(dict.fromkeys(k for r in flat for k in r))
+    try:
+        with open(p[:-5] + 'csv', 'w', encoding='utf-8-sig', newline='') as f:
+            w = csv.DictWriter(f, cols); w.writeheader(); w.writerows(flat)
+    except OSError as e: print('NOTE: measurements.csv was not updated (%s). Is it open in Excel? Nothing is lost: it is all in measurements.jsonl.' % e)
+
 def measure(S, m, ctx, names, M=None, settle=2.5, stage=None, detail=''):
     """read the patterns in order; raw XYZ goes in the session, corrected values come back"""
     out = {}
@@ -570,8 +602,12 @@ def measure(S, m, ctx, names, M=None, settle=2.5, stage=None, detail=''):
         if stage == 'read': prog('read', i + 1, len(names), 'reading %s' % PATTERN_WORDS[n])
         elif stage: prog(stage, *stage_count(), '%s · reading %s' % (detail, PATTERN_WORDS[n]))
         show(n); nap(settle + (1.0 if n == 'K' else 0))
-        raw = m.read()
-        S['readings'].append(dict(t=now(), pattern=n, xyz=raw, **ctx))
+        r = dict(t=now(), pattern=n, **ctx)
+        try: raw = m.read()
+        except MeterError as e: log_reading(S, dict(r, xyz=None, error=str(e))); raise
+        log_reading(S, dict(r, xyz=raw, unit='lux' if ctx['pos'] == 'beam' else 'cd/m2', xyz_screen=[round(float(v), 6) for v in M @ np.array(raw)] if M is not None else None,
+                            meter=m.name, meter_said=m.said))
+        S['readings'].append(dict(r, xyz=raw))
         out.setdefault(n, []).append(M @ np.array(raw) if M is not None else np.array(raw))
     show('K')
     return out
@@ -745,6 +781,7 @@ def cmd_baseline(a):
     j = Jvc()
     try:
         st = projector_state(j); check_picture(st); check_laser(S, st)
+        begin_run(S, 'baseline ' + a.pos, st)
         prog('setup', detail='aperture 0, High Bright')
         note_found(j)
         j.set_temp(HIGH_BRIGHT)
@@ -754,7 +791,7 @@ def cmd_baseline(a):
         nap(APERTURE_WAIT if moved else 2)
         m = Meter(a.pos); S['meter_' + a.pos] = m.name
         try: r = measure(S, m, dict(step='baseline', pos=a.pos, ap=0, temp='09', gains=g), ['W', 'R', 'G', 'B'] * 2, stage='read')   # twice, averaged
-        finally: m.close(); blank(); save(S)
+        finally: m.close(); blank(); save(S); log_csv(S)
     finally:
         try: put_back(j, a.keep)
         finally: j.close()
@@ -795,6 +832,7 @@ def cmd_fit(a):
     C = dict(made=now(), session=S['name'], ccss=S['ccss'], meter=S.get('meter_beam'), meter_flags_beam=POS_FLAGS['beam'], meter_flags_screen=POS_FLAGS['screen'],
              note='Multiply XYZ read with the CCSS named here through the diffuser (spotread -a) by this matrix to get XYZ as read off the screen. '
                   'Colors hold anywhere in the beam and at any aperture; brightness only with the meter where it was for the beam baseline.',
+             lux=round(float(L[3][1]), 3), nits=round(float(Y), 3), lux_per_nit=round(float(L[3][1] / Y), 5),
              matrix=M.round(6).tolist(), minutes_between_baselines=round(gap, 1), check=rows)
     for f in (os.path.join(SESS_DIR, S['name'], 'diffuser_correction.json'), os.path.join(SESS_DIR, 'diffuser_correction.json')):
         json.dump(C, open(f, 'w', encoding='utf8'), indent=1)
@@ -802,6 +840,7 @@ def cmd_fit(a):
     print('Diffuser correction made. How far the diffuser moves each color (dE ITP, brightness matched):')
     for r in rows: print('  %-5s screen x %.4f y %.4f | beam x %.4f y %.4f | shift %.2f -> %.2f after correction'
                          % (r['color'], *r['screen_xy'], *r['beam_xy'], r['diffuser_shift_dE'], r['after_correction_dE']))
+    print('White at aperture 0: %s lux at the meter = %.1f nits on the screen, so 1 nit = %.2f lux.' % ('{:,.0f}'.format(L[3][1]), Y, L[3][1] / Y))
     print('Baselines taken %.0f min apart.%s' % (gap, '  NOTE: over 15 min; the light may have changed in between.' if gap > 15 else ''))
     print('Saved: %s\nNext, meter left where it is: sweep' % os.path.join(SESS_DIR, 'diffuser_correction.json'))
 
@@ -851,6 +890,7 @@ def cmd_sweep(a):
     j = Jvc(); m = None
     try:
         st = projector_state(j); check_picture(st); check_laser(S, st)
+        begin_run(S, 'sweep', st, target=list(TARGET), correction=fit_id)
         note_found(j)
         prog('gaintest', detail=TEMP_NAMES[temp])
         j.set_temp(temp); was = note_mode(j, temp)      # the only mode whose gains or Correction are touched
@@ -882,6 +922,9 @@ def cmd_sweep(a):
             if k == 0:                              # gains 0: this should be High Bright's own white
                 hb = next(r for r in fit['check'] if r['color'] == 'white')['screen_xy']; off = white_dE(W, hb)
                 S['start_vs_high_bright_dE'] = round(off, 2)
+                if fit.get('nits') and fit['session'] == S['name'] and ap == 0:      # and its light, if the meter has not moved
+                    S['start_vs_high_bright_light'] = lr = round(float(W[1] / fit['nits']), 4)
+                    if abs(lr - 1) > .05: print('  NOTE: aperture 0 reads %.0f%% of the light it had in the beam reading. If the meter was moved since, the nits on screen are off: do step 2 again.' % (100 * lr))
                 if off > 2: print('  NOTE: %s at gains 0 is %.1f dE from High Bright as measured on the screen. Check its Correction is High Bright.' % (TEMP_NAMES[temp], off))
             while True:
                 e = white_dE(W); rounds.append(dict(gains=list(g), W=W.tolist(), dE=round(e, 3)))
@@ -895,23 +938,25 @@ def cmd_sweep(a):
                 j.set_gains(nxt); W_old, g_old = W, g; g = nxt
                 W = measure(S, m, ctx(), ['W'], M, stage='aperture', detail='%s · gains %s' % (here, gstr(g)))['W'][0]
                 learn_p(S, P, W_old, g_old, W, g)
-            r = measure(S, m, ctx(), ['K', 'K', 'W'], M, stage='aperture', detail='%s · contrast' % here)
+            r = measure(S, m, ctx(), ['K', 'K', 'W', 'R', 'G', 'B'], M, stage='aperture', detail='%s · contrast and gamut' % here)
             K = np.mean(r['K'], 0); W2 = r['W'][0]; Wm = (W + W2) / 2
             con = Wm[1] / K[1] if K[1] > 0 else None
-            S['sweep'][str(ap)] = dict(t=now(), ap=ap, temp=temp, gains=list(g), status=status, rounds=rounds,
+            nits = round(float(Wm[1]), 3) if fit['session'] == S['name'] else None      # only with the meter where it was for the beam reading
+            S['sweep'][str(ap)] = dict(t=now(), nits=nits, black_nits=round(float(K[1]), 6) if nits else None,
+                                       lux=round(float((np.linalg.inv(M) @ Wm)[1]), 3), primaries={n: r[n][0].tolist() for n in 'RGB'}, color_profile=st['color_profile'], ap=ap, temp=temp, gains=list(g), status=status, rounds=rounds,
                                        W=Wm.tolist(), K=K.tolist(), Ks=[v.tolist() for v in r['K']], contrast=round(con) if con else None,
                                        white_dE=round(white_dE(Wm), 3), dE_start=rounds[0]['dE'], drift_pct=round(abs(W2[1] / W[1] - 1) * 100, 2),
                                        target=list(TARGET), fit=fit_id)
             save(S)
-            print('  aperture %3d  DONE (%s): gains %s, contrast %s:1, white moved %.1f%% during contrast'
-                  % (ap, status, gstr(g), '{:,}'.format(round(con)) if con else 'n/a', S['sweep'][str(ap)]['drift_pct']))
+            print('  aperture %3d  DONE (%s): gains %s, contrast %s:1, %s, white moved %.1f%% during contrast'
+                  % (ap, status, gstr(g), '{:,}'.format(round(con)) if con else 'n/a', '%.1f nits on screen' % nits if nits else 'nits unknown (correction from another session)', S['sweep'][str(ap)]['drift_pct']))
             if not con: print('  NOTE: black read 0 or less: below what the meter can read here.')
         prog('aperture', len(todo), len(todo), 'all %d done' % len(todo))
     finally:
         if m: m.close()
         blank()
         try: put_back(j, a.keep)
-        finally: j.close(); save(S)
+        finally: j.close(); save(S); log_csv(S)
     print('Next: report')
 
 def try_password(pw, host=None, style=None):
@@ -972,6 +1017,17 @@ def chart(w, h, xs, series, lo, hi, step, fmt='{:,.0f}', labels=None):
         if v is not None: o.append(_t(X(i), Y(v) + dy, fmt.format(v), 14, c, w=600))
     for i, x in enumerate(xs): o.append(_t(X(i), h - 14, x, 15))
     return f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">{"".join(o)}</svg>'
+def trade_chart(w, h, pts, unit):
+    """contrast against brightness, a dot per aperture"""
+    if not pts: return ''
+    L, R, T, Bm = 78, 40, 24, 44; hi, st = nice(max(p[2] for p in pts) * 1.12); xh = max(p[1] for p in pts) * 1.04; e = 10 ** math.floor(math.log10(xh)) / 10
+    xs = next(m * e for m in (1, 2, 5, 10, 20, 50) if xh / (m * e) <= 8)
+    X = lambda v: L + v / xh * (w - L - R); Y = lambda v: T + (hi - v) / hi * (h - T - Bm); o = []
+    for v in np.arange(0, hi + 1e-9, st): o.append(f'<path d="M{L} {Y(v):.1f}H{w - R}" stroke="{GR if v else "#3a424e"}"/>' + _t(L - 10, Y(v) + 6, '{:,.0f}'.format(v), 15, DIM, 'end'))
+    for v in np.arange(0, xh, xs): o.append(_t(X(v), h - 14, '%g %s' % (v, unit) if unit == 'nits' else '%g%%' % v, 15))
+    o.append('<path d="M' + 'L'.join('%.1f %.1f' % (X(b), Y(c)) for _, b, c in pts) + f'" fill="none" stroke="{BLUE}" stroke-width="3" stroke-linejoin="round"/>')
+    for a, b, c in pts: o.append(f'<circle cx="{X(b):.1f}" cy="{Y(c):.1f}" r="5" fill="{BLUE}" stroke="{BG}" stroke-width="2"/>' + _t(X(b), Y(c) - 13, a, 14, INK, w=600))
+    return f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">{"".join(o)}</svg>'
 def nice(hi):
     e = 10 ** math.floor(math.log10(hi)); s = next(m * e for m in (1, 2, 2.5, 5, 10) if hi / (m * e) <= 6)
     return s * math.ceil(hi / s), s
@@ -987,9 +1043,10 @@ def cmd_report(a):
     rows = []
     for ap in aps:
         f = F[str(ap)]
-        rows.append(dict(aperture=ap, contrast=f['contrast'], white_Y=round(f['W'][1], 3), black_Y=round(f['K'][1], 6),
+        rows.append(dict(aperture=ap, contrast=f['contrast'], nits_on_screen=f.get('nits'), black_nits=f.get('black_nits'), lux_at_meter=f.get('lux'), white_Y=round(f['W'][1], 3), black_Y=round(f['K'][1], 6),
                          light_pct_of_ap0=round(100 * f['W'][1] / W0, 1) if W0 else None, gain_red=f['gains'][0], gain_green=f['gains'][1],
                          gain_blue=f['gains'][2], white_dE_start=f['dE_start'], white_dE_end=f['white_dE'], rounds=len(f['rounds']),
+                         **{'%s_%s' % (n, c): round(v, 4) for n, p in (('red', 'R'), ('green', 'G'), ('blue', 'B')) for c, v in zip('xy', xy(f['primaries'][p]) if f.get('primaries') else ())},
                          mode=TEMP_NAMES.get(f['temp'], f['temp']), target_x=W['target'][0], target_y=W['target'][1], status=f['status']))
     with open(os.path.join(d, 'results.csv'), 'w', encoding='utf8') as fo:
         fo.write(','.join(rows[0]) + '\n')
@@ -1000,6 +1057,10 @@ def cmd_report(a):
     con = chart(1480, 360, xs, [(cs, BLUE)], 0, top, st, labels=[(i, v, INK) for i, v in enumerate(cs)])
     lp = [r['light_pct_of_ap0'] for r in rows]
     light = chart(720, 300, xs, [(lp, BLUE)], 0, 100, 20, '{:.0f}%', labels=[(i, v, INK) for i, v in enumerate(lp) if i % 3 == 0 and i])
+    nt = [r['nits_on_screen'] for r in rows]; has_nits = all(nt)
+    lname = 'Brightness on screen, nits (estimated)' if has_nits else 'Light, % of aperture 0'
+    if has_nits: ntop, ns = nice(max(nt) * 1.12); light = chart(720, 300, xs, [(nt, BLUE)], 0, ntop, ns, '{:,.0f}', labels=[(i, v, INK) for i, v in enumerate(nt) if i % 3 == 0])
+    trade = trade_chart(1480, 400, [(r['aperture'], n, r['contrast']) for r, n in zip(rows, nt if has_nits else lp) if n and r['contrast']], 'nits' if has_nits else '%')
     gr = [[r['gain_' + c] for r in rows] for c in ('red', 'green', 'blue')]
     lo = min([v for s in gr for v in s if v is not None] or [-10]); lo, gs = -nice(max(10, -lo) * 1.1)[0], nice(max(10, -lo) * 1.1)[1]
     gains = chart(720, 300, xs, [(gr[0], RED), (gr[1], GREEN), (gr[2], BLUE2)], lo, 0, gs, '{:.0f}')
@@ -1019,7 +1080,8 @@ def cmd_report(a):
     html = f'''<meta charset="utf-8"><style>{css}</style><h1>JVC {S.get('model', '')} at every lens aperture</h1>
 <p>LD Power 100, gains changed in {temp} from High Bright, white calibrated to {target_name(W['target'])} with Gain red, green and blue at each aperture. 10% window, {S.get('meter', 'meter')} in the beam with its diffuser, {'no correction file' if S['ccss'] == 'none' else 'CCSS ' + S['ccss']} plus a diffuser correction made against the screen.{' SIMULATED DATA.' if S.get('sim') else ''}</p>
 <h2>Contrast, full white window against full black</h2>{con}
-<div class="r"><div><h2>Light, % of aperture 0</h2>{light}</div>
+<h2>Contrast against brightness, one dot per aperture</h2>{trade}
+<div class="r"><div><h2>{lname}</h2>{light}</div>
 <div><h2>Gains that give {target_name(W['target'])}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>
 <div class="r"><div><h2>White error, dE ITP</h2>{leg([(DIM, 'On arriving at the aperture'), (BLUE, 'After calibration')])}{err}</div>
 <div style="width:720px"><h2>Diffuser correction</h2>{fit}</div></div>'''
@@ -1030,7 +1092,7 @@ def cmd_report(a):
         prof = os.path.join(d, '.edge-profile')
         try:
             subprocess.run([EDGE, '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--force-device-scale-factor=1.25',
-                            '--user-data-dir=' + prof, '--window-size=1600,1500', '--screenshot=' + png, 'file:///' + hp.replace('\\', '/')],
+                            '--user-data-dir=' + prof, '--window-size=1600,1960', '--screenshot=' + png, 'file:///' + hp.replace('\\', '/')],
                            timeout=40, capture_output=True)
         except subprocess.TimeoutExpired: pass
         for _ in range(40):                   # Edge hands off and writes the file a moment later
@@ -1038,9 +1100,9 @@ def cmd_report(a):
             time.sleep(.5)
         time.sleep(1.5); shutil.rmtree(prof, ignore_errors=True)
     print('Saved: %s\n       %s%s' % (os.path.join(d, 'results.csv'), hp, ('\n       ' + png) if os.path.exists(png) else '  (no PNG: Edge did not make one)'))
-    print('aperture | contrast | light % | gains R,G,B | white dE start -> end | rounds | status')
+    print('aperture | contrast | nits   | light % | gains R,G,B | white dE start -> end | rounds | status')
     for r in rows:
-        print('%8d | %8s | %7s | %-11s | %5.2f -> %4.2f | %6d | %s' % (r['aperture'], '{:,}'.format(r['contrast']) if r['contrast'] else '-', r['light_pct_of_ap0'] or '-',
+        print('%8d | %8s | %6s | %7s | %-11s | %5.2f -> %4.2f | %6d | %s' % (r['aperture'], '{:,}'.format(r['contrast']) if r['contrast'] else '-', '%.1f' % r['nits_on_screen'] if r['nits_on_screen'] else '-', r['light_pct_of_ap0'] or '-',
               gstr([r['gain_red'], r['gain_green'], r['gain_blue']]), r['white_dE_start'], r['white_dE_end'], r['rounds'], r['status']))
 
 def main():
