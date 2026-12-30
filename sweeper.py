@@ -162,23 +162,38 @@ def sim_read(pos):
     return list(v * (1 + rng.normal(0, .0008, 3)))
 
 # ---------------------------------------------------------------- pattern generator
-def show(name):
+def show(name, tries=2):
     _sim['pattern'] = name
     if SIM: return
     r, g, b = PATTERNS[name]
     if not PGEN_HOST: raise PgenError('its address is not set')
     cmd = 'RGB=RECTANGLE;%d,%d;100;%d,%d,%d;0,0,0;-1,-1' % (*WINDOW, r, g, b)
-    try: s = socket.create_connection((PGEN_HOST, 85), timeout=5)
-    except OSError as e: raise PgenError(str(e))
-    try:
-        s.sendall(cmd.encode() + b'\x02\r'); buf = b''
-        while not buf.endswith(b'\x02\r'):
-            try: d = s.recv(4096)
-            except socket.timeout: break
-            if not d: break
-            buf += d
-    finally: s.close()
+    for left in reversed(range(tries)):      # the same pattern twice does no harm
+        try: pgen_ask(PGEN_HOST, cmd); return
+        except PgenError:
+            if not left: raise
+            time.sleep(1)
 class PgenError(RuntimeError): pass
+
+def pgen_ask(host, cmd, timeout=5):
+    """send one command and return what follows OK. A PGenerator (seen on 1.5) answers OK, or OK:value, then 02 0D, within
+    about 50 ms. Anything else is an error: a pattern that never came up would be measured as if it had."""
+    end = time.monotonic() + timeout; buf = b''
+    try:
+        with socket.create_connection((host, 85), timeout=timeout) as s:
+            s.sendall(cmd.encode() + b'\x02\r')
+            while b'\x02' not in buf:
+                left = end - time.monotonic()
+                if left <= 0: raise socket.timeout()
+                s.settimeout(left); d = s.recv(4096)
+                if not d: raise PgenError('it closed the connection without a full reply')
+                buf += d
+                if len(buf) > 65536: raise PgenError('its reply makes no sense')
+    except socket.timeout: raise PgenError('no reply within %g seconds. If it is on, it may be stuck: restart it' % timeout)
+    except OSError as e: raise PgenError(str(e))
+    r = buf.split(b'\x02')[0].decode('latin1').strip()
+    if r != 'OK' and not r.startswith('OK:'): raise PgenError('it replied "%s" instead of OK' % r[:60])
+    return r[3:]
 
 # ---------------------------------------------------------------- projector network control (JVC, TCP 20554)
 class JvcError(RuntimeError): pass
@@ -399,8 +414,8 @@ def probe_projector(host):
 
 def probe_pgen(host):
     if SIM: return True
-    try: socket.create_connection((host, 85), timeout=3).close(); return True
-    except OSError: return False
+    try: return bool(pgen_ask(host, 'CMD:GET_PGENERATOR_VERSION', 3))
+    except PgenError: return False
 
 def _local_nets():
     ips = set()
@@ -414,8 +429,8 @@ def find_on_network(what, hosts=None):
     def look(h):
         try:
             with socket.create_connection((h, port), timeout=1.0) as c:
-                if what != 'projector': return h
-                c.settimeout(2); return h if c.recv(5).startswith(b'PJ_') else None
+                if what == 'projector': c.settimeout(2); return h if c.recv(5).startswith(b'PJ_') else None
+            return h if probe_pgen(h) else None
         except OSError: return None
     hosts = hosts or ['%s.%d' % (n, i) for n in _local_nets() for i in range(1, 255)]
     with ThreadPoolExecutor(64) as ex: return [h for h in ex.map(look, hosts) if h]
@@ -643,7 +658,7 @@ def put_back(j, keep):
         raise JvcError('the settings were NOT put back (%s). Use "Restore settings" (or `restore`) to try again.%s' % (e, ' What went wrong first: %s' % cause if cause else ''))
 
 def blank():
-    try: show('K')
+    try: show('K', tries=1)      # do not keep the projector's restore waiting on a stuck generator
     except (PgenError, OSError): pass
 
 def check_picture(st):

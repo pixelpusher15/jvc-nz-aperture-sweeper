@@ -489,7 +489,7 @@ class Setup:
             if not h: self.mark(key, 'todo', 'The PGenerator that puts up the test patterns. Press Find it, or type its address.'); return
             self.mark(key, 'active', 'Looking for it…')
             self.back(key, lambda: sweeper.probe_pgen(h), lambda ok: self.mark(key, 'done' if ok is True else 'fail', 'Answering. Put the receiver on its input when you measure.' if ok is True else
-                                                                               'Not answering. Is it switched on?'))
+                                                                               'Not answering. Is it switched on? If it is, restart it.'))
         else:
             if not quiet: self.mark('argyll', 'active', 'Looking for it…')
             path = os.path.expandvars(self.spotread)
