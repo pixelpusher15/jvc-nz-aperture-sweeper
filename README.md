@@ -87,8 +87,11 @@ The same for both baselines and the sweep, so everything is measured in one stat
 | Where | Setting |
 |---|---|
 | PGenerator | RGB, full range (0-255), BT.2020, SDR |
-| Projector | Color Profile BT.2020 (the widest without a filter), Input Level Enhanced (0-255) |
+| Projector | Color Profile BT.2020 (the widest without a filter), Input Level Enhanced (0-255). If the picture mode doesn't take BT.2020: picture mode Natural |
 | Projector | Color Temp Custom1 or Custom2, Correction High Bright, gains 0 0 0, offsets 0 0 0 |
+
+Each picture mode has its own settings, LD Power included. If the laser is at another level in Natural, the
+tool switches back and says so: it never changes the laser itself.
 
 The gains then change at each aperture of the sweep, aperture 0 included. The projector's own settings go
 back after every step. The PGenerator and Dynamic Control stay changed between the steps, and go back
@@ -132,7 +135,7 @@ It never touches the laser current and saves nothing to the projector's calibrat
 
 - Projector at **LD Power 100**, and on for 15 to 20 minutes (recommended). The tool says so if the
   light is still changing during a baseline, or if the laser current changes during a session.
-- Picture mode Natural, gamma 2.4. The rest is set for you (see below). If
+- Gamma 2.4. The rest is set for you (see below). If
   Dynamic Control is on, the app offers to turn it off, and turns it back on when the sweep is finished
   or you close the app. The tool won't measure without a signal.
 - Receiver on input **PGen**.

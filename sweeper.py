@@ -94,6 +94,7 @@ POS_FLAGS = {'screen': ['-p'], 'beam': ['-a']}
 PATTERNS = dict(W=(255, 255, 255), R=(255, 0, 0), G=(0, 255, 0), B=(0, 0, 255), K=(0, 0, 0))
 HIGH_BRIGHT = '09'
 WIDE = '24'                                     # Color Profile BT.2020 (Normal): the widest that puts no filter in the light
+NATURAL = '03'                                  # the picture mode that takes it
 PROFILES = {'00': 'Off', '03': 'BT.709', '04': 'Cinema', '08': 'Video', '0B': 'BT.2020 (Wide)', '21': 'DCI', '23': 'Vivid', '24': 'BT.2020', '26': 'Auto'}
 LEVELS = {'0': 'Standard (16-235)', '1': 'Enhanced (0-255)', '2': 'Super White (16-255)', '3': 'Auto'}
 # what the PGenerator has to send: RGB, full range, BT.2020, SDR (the patterns are 0 to 255)
@@ -146,7 +147,7 @@ def nap(sec):
     if not SIM: time.sleep(sec)
 
 # ---------------------------------------------------------------- simulated projector and meter (SWEEP_SIM=1)
-_sim = dict(pattern='K', dc=os.environ.get('SWEEP_SIM_DC', '0'), ap=-5, prof='26', level='3', pgen=dict(PGEN_WANT, COLORIMETRY='2'), offs={'0A': [1, 0, -2], '0B': [0, 0, 0]}, temp='02', gains={'0A': [-4, -9, -22], '0B': [-30, 0, -7]}, corr={'0A': '02', '0B': '04'}, pos='screen')
+_sim = dict(pattern='K', dc=os.environ.get('SWEEP_SIM_DC', '0'), pm='03', laser=219, others={}, ap=-5, prof='26', level='3', pgen=dict(PGEN_WANT, COLORIMETRY='2'), offs={'0A': [1, 0, -2], '0B': [0, 0, 0]}, temp='02', gains={'0A': [-4, -9, -22], '0B': [-30, 0, -7]}, corr={'0A': '02', '0B': '04'}, pos='screen')
 _SIM_STATE = os.environ.get('SWEEP_SIM_STATE')
 if SIM and _SIM_STATE and os.path.exists(_SIM_STATE): _sim.update(json.load(open(_SIM_STATE)))
 _SIM_P = np.array([[.62, .20, .17], [.30, .70, .07], [.01, .09, .98]])     # native primaries, columns R G B
@@ -154,7 +155,7 @@ _SIM_TEMP = {'09': (1, 1, 1), '02': (.97, .93, .90), '04': (.90, .92, 1)}   # wh
 _SIM_DIFF = np.array([[1.012, .010, -.004], [.006, .995, .002], [-.003, .012, 1.045]])  # screen -> diffuser
 def sim_save():
     if _SIM_STATE:
-        with open(_SIM_STATE, 'w') as f: json.dump({k: _sim[k] for k in ('ap', 'temp', 'gains', 'corr', 'dc', 'prof', 'level', 'offs', 'pgen')}, f)
+        with open(_SIM_STATE, 'w') as f: json.dump({k: _sim[k] for k in ('ap', 'temp', 'gains', 'corr', 'dc', 'prof', 'level', 'offs', 'pgen', 'pm', 'laser', 'others')}, f)
 def sim_read(pos):
     rng = np.random.default_rng(abs(hash((_sim['pattern'], _sim['ap'], str(_sim['gains']), pos, time.time_ns()))) % 2**32)
     a = -_sim['ap']
@@ -372,6 +373,10 @@ class Jvc:
         except JvcError: return None
     def put(self, cmd, v, what):
         if v is not None and self.read(cmd) != v and not self.set(cmd, v): raise JvcError('the projector did not take %s' % what)
+    def put_mode(self, code):
+        if self.read('PMPM') == code: return
+        if not self.set('PMPM', code, timeout=12): raise JvcError('the projector did not take picture mode %s' % ('Natural' if code == NATURAL else code))
+        nap(4)                                    # it loads that mode's own settings
     def set_dynamic(self, v):
         if not self.set('PMDC', v): raise JvcError('the projector did not turn Dynamic Control %s' % ('off' if v == '0' else 'back on'))
     def _gain_now(self, c): return _num(self.get(c))
@@ -392,7 +397,7 @@ class Jvc:
         if cmd == 'PMCC':
             if t not in _sim['corr'] or os.environ.get('SWEEP_SIM_NO_CORR') == '1': raise JvcError('the projector did not answer the read PMCC')
             return _sim['corr'][t]
-        return {'PW': '1', 'SC': os.environ.get('SWEEP_SIM_SC', '1'), 'PMPM': '03', 'PMPR': _sim['prof'], 'PMGT': '08', 'ISIL': _sim['level'], 'IFCM': '9' if _sim['pgen']['COLORIMETRY'] == '9' else '2', 'IFXV': '0', 'PMDC': _sim['dc'], 'PMCV': '00DB', 'MD': 'ILAFPJ -- D8A2',
+        return {'PW': '1', 'SC': os.environ.get('SWEEP_SIM_SC', '1'), 'PMPM': _sim['pm'], 'PMPR': _sim['prof'], 'PMGT': '08', 'ISIL': _sim['level'], 'IFCM': '9' if _sim['pgen']['COLORIMETRY'] == '9' else '2', 'IFXV': '0', 'PMDC': _sim['dc'], 'PMCV': _hex4(_sim['laser']), 'MD': 'ILAFPJ -- D8A2',
                 'PMLA': _hex4(_sim['ap']), 'PMCL': t}[cmd]
     def _sim_set(self, cmd, value):
         t = _sim['temp']
@@ -402,8 +407,11 @@ class Jvc:
         elif cmd == 'PMCL': _sim['temp'] = value
         elif cmd == 'PMDC': _sim['dc'] = value
         elif cmd == 'PMPR':
-            if os.environ.get('SWEEP_SIM_NO_2020') != '1' or value != WIDE: _sim['prof'] = value
+            if os.environ.get('SWEEP_SIM_NO_2020') not in ('1', _sim['pm']) or value != WIDE: _sim['prof'] = value
         elif cmd == 'ISIL': _sim['level'] = value
+        elif cmd == 'PMPM' and value != _sim['pm']:
+            own = ('ap', 'temp', 'gains', 'corr', 'dc', 'prof', 'offs', 'laser')
+            here = json.loads(json.dumps({k: _sim[k] for k in own})); _sim['others'][_sim['pm']] = here; _sim.update(_sim['others'].pop(value, json.loads(json.dumps(here)))); _sim['pm'] = value
         elif cmd in OFFSETS and t in _sim['offs']: _sim['offs'][t][OFFSETS.index(cmd)] = _num(value)
         elif cmd == 'PMCC' and t in _sim['corr']: _sim['corr'][t] = value
         elif cmd in ('PMGR', 'PMGG', 'PMGB') and t in _sim['gains']: _sim['gains'][t][('PMGR', 'PMGG', 'PMGB').index(cmd)] = _num(value)
@@ -708,8 +716,15 @@ def note_mode(j, code):
     return f['modes'][code]
 
 def _put(j, f, dynamic):
-    if dynamic and 'dynamic' in f: j.set_dynamic(f['dynamic'])
+    _put_found(j, f)
+    if dynamic and 'dynamic' in f: j.set_dynamic(f['dynamic'])      # last: it belongs to the picture mode as found
+def _put_found(j, f):
     if 'aperture' not in f: return
+    if f.get('own_mode') and f.get('switched'): j.put_mode(NATURAL)      # what follows was found in Natural, and belongs there
+    if not f.get('own_mode') or f.get('switched'): _put_picture(j, f)
+    if f.get('own_mode'): j.put_mode(f['own_mode'])
+def _put_picture(j, f):
+    if f.get('dynamic_there'): j.set_dynamic(f['dynamic_there'])
     j.put('PMPR', f.get('profile'), 'its Color Profile back')
     for code, m in f['modes'].items():
         j.set_temp(code)
@@ -764,12 +779,31 @@ def check_picture(st):
     if st['dynamic_control'] not in ('0', None): raise JvcError('Dynamic Control is on. It dims the laser on black, so contrast would read far too high. Turn it off (`dynamic-off` does that, and `restore` turns it back on), then start again.')
     if st['signal'] == '0': raise JvcError('the projector has no signal. Put the receiver on the PGenerator\'s input, then start again.')
 
+def to_natural(j, st):
+    """for a picture mode that does not take BT.2020. Every mode has settings of its own, so what is found in Natural is
+    noted once there, and goes back before the projector's own mode does"""
+    f = found_pending()
+    if f.get('own_mode') or f['modes']: raise JvcError('an earlier run did not finish. Restore the settings first, then start again.')
+    f['own_mode'] = st['picture_mode']; _found_save(f)
+    j.put_mode(NATURAL)
+    there = dict(aperture=j.aperture(), temp=j.temp(), profile=j.read('PMPR'), gamma=j.read('PMGT'), switched=True); dc = j.read('PMDC')
+    if dc not in (None, '0'): there['dynamic_there'] = dc
+    _found_save(dict(f, **there))
+    print('Picture mode Natural for this: the one it was in does not take BT.2020. It goes back afterwards.')
+    lc = j.read('PMCV')
+    if lc is not None and st['laser_current'] is not None and _num(lc) != st['laser_current']:
+        raise JvcError('LD Power is not the same in picture mode Natural (laser current %d there, %d in the mode it was in). Choose Natural in the menu, set LD Power to 100 there, then start again.' % (_num(lc), st['laser_current']))
+    if 'dynamic_there' in there: j.set_dynamic('0')
+    return dict(st, picture_mode=NATURAL, gamma=there['gamma'], dynamic_control='0' if dc is not None else None)
+
 def prepare(j, S, st, temp, step, ready, **more):
     """the same for both baselines and the sweep: BT.2020, 0-255, the custom mode based on High Bright, gains and offsets 0"""
     note_found(j)
     prog('gaintest', detail='BT.2020, %s based on High Bright, gains and offsets 0' % TEMP_NAMES[temp])
-    if j.read('PMPR') != WIDE and not j.set('PMPR', WIDE):
-        print('  NOTE: the projector does not take Color Profile BT.2020 in this picture mode, so %s stays. Picture mode Natural has it.' % PROFILES.get(st['color_profile'], st['color_profile']))
+    wide = lambda: j.read('PMPR') == WIDE or j.set('PMPR', WIDE)
+    if not wide():
+        if st['picture_mode'] != NATURAL: st = to_natural(j, st)
+        if not wide(): p = j.read('PMPR'); print('  NOTE: the projector does not take Color Profile BT.2020, so it is measured in %s.' % PROFILES.get(p, p))
     lev = j.read('ISIL')
     if lev is not None and lev != '1' and not j.set('ISIL', '1') and j.read('ISIL') != '3':
         raise JvcError('its Input Level is %s and it will not change. Set it to Enhanced (0-255) in the menu: the patterns are 0 to 255.' % LEVELS.get(lev, lev))
