@@ -93,6 +93,11 @@ GAIN_MIN, GAIN_MAX = -255, 0
 POS_FLAGS = {'screen': ['-p'], 'beam': ['-a']}
 PATTERNS = dict(W=(255, 255, 255), R=(255, 0, 0), G=(0, 255, 0), B=(0, 0, 255), K=(0, 0, 0))
 HIGH_BRIGHT = '09'
+WIDE = '24'                                     # Color Profile BT.2020 (Normal): the widest that puts no filter in the light
+PROFILES = {'00': 'Off', '03': 'BT.709', '04': 'Cinema', '08': 'Video', '0B': 'BT.2020 (Wide)', '21': 'DCI', '23': 'Vivid', '24': 'BT.2020', '26': 'Auto'}
+LEVELS = {'0': 'Standard (16-235)', '1': 'Enhanced (0-255)', '2': 'Super White (16-255)', '3': 'Auto'}
+# what the PGenerator has to send: RGB, full range, BT.2020, SDR (the patterns are 0 to 255)
+PGEN_WANT = {'COLOR_FORMAT': '0', 'RGB_QUANT_RANGE': '2', 'COLORIMETRY': '9', 'IS_SDR': '1', 'IS_HDR': '0', 'IS_LL_DOVI': '0', 'IS_STD_DOVI': '0'}
 MODES = {'custom1': '0A', 'custom2': '0B'}      # where gains are changed: one of these, based on High Bright, and nowhere else
 GAIN_TEMPS = ('0A', '0B', '0C', '14')           # the color temperatures that have gains, by JVC's specification
 TEMP_NAMES = {'00': '5500K', '02': '6500K', '04': '7500K', '08': '9300K', '09': 'High Bright', '0A': 'Custom1', '0B': 'Custom2',
@@ -141,12 +146,15 @@ def nap(sec):
     if not SIM: time.sleep(sec)
 
 # ---------------------------------------------------------------- simulated projector and meter (SWEEP_SIM=1)
-_sim = dict(pattern='K', dc=os.environ.get('SWEEP_SIM_DC', '0'), ap=-5, temp='02', gains={'0A': [-4, -9, -22], '0B': [-30, 0, -7]}, corr={'0A': '02', '0B': '04'}, pos='screen')
+_sim = dict(pattern='K', dc=os.environ.get('SWEEP_SIM_DC', '0'), ap=-5, prof='26', level='3', pgen=dict(PGEN_WANT, COLORIMETRY='2'), offs={'0A': [1, 0, -2], '0B': [0, 0, 0]}, temp='02', gains={'0A': [-4, -9, -22], '0B': [-30, 0, -7]}, corr={'0A': '02', '0B': '04'}, pos='screen')
 _SIM_STATE = os.environ.get('SWEEP_SIM_STATE')
 if SIM and _SIM_STATE and os.path.exists(_SIM_STATE): _sim.update(json.load(open(_SIM_STATE)))
 _SIM_P = np.array([[.62, .20, .17], [.30, .70, .07], [.01, .09, .98]])     # native primaries, columns R G B
 _SIM_TEMP = {'09': (1, 1, 1), '02': (.97, .93, .90), '04': (.90, .92, 1)}   # what each color temperature does to the channels
 _SIM_DIFF = np.array([[1.012, .010, -.004], [.006, .995, .002], [-.003, .012, 1.045]])  # screen -> diffuser
+def sim_save():
+    if _SIM_STATE:
+        with open(_SIM_STATE, 'w') as f: json.dump({k: _sim[k] for k in ('ap', 'temp', 'gains', 'corr', 'dc', 'prof', 'level', 'offs', 'pgen')}, f)
 def sim_read(pos):
     rng = np.random.default_rng(abs(hash((_sim['pattern'], _sim['ap'], str(_sim['gains']), pos, time.time_ns()))) % 2**32)
     a = -_sim['ap']
@@ -194,8 +202,33 @@ def pgen_ask(host, cmd, timeout=5):
     if r != 'OK' and not r.startswith('OK:'): raise PgenError('it replied "%s" instead of OK' % r[:60])
     return r[3:]
 
+def pgen_get(k): return _sim['pgen'][k] if SIM else pgen_ask(PGEN_HOST, 'CMD:GET_PGENERATOR_CONF_' + k)
+def pgen_set(new):
+    """change its settings, restart it (they count only then) and check"""
+    if SIM: _sim['pgen'].update(new); sim_save(); return
+    for k, v in new.items(): pgen_ask(PGEN_HOST, 'CMD:SET_PGENERATOR_CONF_%s:%s' % (k, v))
+    time.sleep(.2); pgen_ask(PGEN_HOST, 'RESTARTPGENERATOR:', 15); end = time.time() + 25
+    while True:
+        try: got = {k: pgen_get(k) for k in new}; break
+        except PgenError:
+            if time.time() > end: raise PgenError('it did not come back after its restart')
+            time.sleep(.5)
+    bad = [k for k in new if got[k] != new[k]]
+    if bad: raise PgenError('it did not take %s' % ', '.join('%s %s' % (k, new[k]) for k in bad))
+def pgen_signal():
+    """RGB full range, BT.2020, SDR; what it was goes in the as-found note, and stays changed until `restore`"""
+    if not PGEN_HOST: raise PgenError('its address is not set')
+    mv = found_moved()
+    if mv: raise JvcError('a run on the projector at %s was cut off. Settle that first: `restore --from %s` or `restore --not-from %s`.' % (mv[0], mv[0], mv[0]))
+    prog('pgen'); was = {k: pgen_get(k) for k in PGEN_WANT}; new = {k: v for k, v in PGEN_WANT.items() if was[k] != v}
+    if not new: return
+    f = found_pending() or dict(t=now()); old = dict(was, **f.get('pgen', {}))         # the first note of it is how it was found
+    _found_save(dict(f, pgen={k: old[k] for k in set(new) | set(f.get('pgen', {}))}))
+    pgen_set(new); print('PGenerator set to BT.2020, RGB full range (0-255), SDR.'); nap(6)      # the picture drops while everything locks on again
+
 # ---------------------------------------------------------------- projector network control (JVC, TCP 20554)
 class JvcError(RuntimeError): pass
+OFFSETS = ('PMOR', 'PMOG', 'PMOB')
 DYNAMIC = {'1': 'Low', '2': 'High', '3': 'Balanced'}     # as an NZ500 names them
 
 def _hex4(v): return '%04X' % (int(v) & 0xFFFF)
@@ -327,6 +360,18 @@ class Jvc:
         except JvcError: return None
     def set_correction(self, code):
         if not self.set('PMCC', code): raise JvcError('the projector did not take %s as the Correction of %s' % (TEMP_NAMES.get(code, code), TEMP_NAMES.get(self.temp(), '?')))
+    def offsets(self):
+        """of the custom mode in use; None if the projector will not say"""
+        try: return [_num(self.get(c)) for c in OFFSETS]
+        except JvcError: return None
+    def set_offsets(self, o):
+        for c, v in zip(OFFSETS, o):
+            if _num(self.get(c)) != v and not self.set(c, _hex4(v)): raise JvcError('the projector did not take offset %s %d in %s' % (c[-1], v, TEMP_NAMES.get(self.temp(), '?')))
+    def read(self, cmd):
+        try: return self.get(cmd)
+        except JvcError: return None
+    def put(self, cmd, v, what):
+        if v is not None and self.read(cmd) != v and not self.set(cmd, v): raise JvcError('the projector did not take %s' % what)
     def set_dynamic(self, v):
         if not self.set('PMDC', v): raise JvcError('the projector did not turn Dynamic Control %s' % ('off' if v == '0' else 'back on'))
     def _gain_now(self, c): return _num(self.get(c))
@@ -341,10 +386,13 @@ class Jvc:
         if cmd in ('PMGR', 'PMGG', 'PMGB'):
             if t not in _sim['gains']: raise JvcError('the projector did not answer the read %s' % cmd)
             return _hex4(_sim['gains'][t][('PMGR', 'PMGG', 'PMGB').index(cmd)])
+        if cmd in OFFSETS:
+            if t not in _sim['offs']: raise JvcError('the projector did not answer the read %s' % cmd)
+            return _hex4(_sim['offs'][t][OFFSETS.index(cmd)])
         if cmd == 'PMCC':
             if t not in _sim['corr'] or os.environ.get('SWEEP_SIM_NO_CORR') == '1': raise JvcError('the projector did not answer the read PMCC')
             return _sim['corr'][t]
-        return {'PW': '1', 'SC': os.environ.get('SWEEP_SIM_SC', '1'), 'PMPM': '03', 'PMPR': '03', 'PMGT': '08', 'PMDC': _sim['dc'], 'PMCV': '00DB', 'MD': 'ILAFPJ -- D8A2',
+        return {'PW': '1', 'SC': os.environ.get('SWEEP_SIM_SC', '1'), 'PMPM': '03', 'PMPR': _sim['prof'], 'PMGT': '08', 'ISIL': _sim['level'], 'IFCM': '9' if _sim['pgen']['COLORIMETRY'] == '9' else '2', 'IFXV': '0', 'PMDC': _sim['dc'], 'PMCV': '00DB', 'MD': 'ILAFPJ -- D8A2',
                 'PMLA': _hex4(_sim['ap']), 'PMCL': t}[cmd]
     def _sim_set(self, cmd, value):
         t = _sim['temp']
@@ -353,10 +401,13 @@ class Jvc:
             _sim['ap'] = _num(value)
         elif cmd == 'PMCL': _sim['temp'] = value
         elif cmd == 'PMDC': _sim['dc'] = value
+        elif cmd == 'PMPR':
+            if os.environ.get('SWEEP_SIM_NO_2020') != '1' or value != WIDE: _sim['prof'] = value
+        elif cmd == 'ISIL': _sim['level'] = value
+        elif cmd in OFFSETS and t in _sim['offs']: _sim['offs'][t][OFFSETS.index(cmd)] = _num(value)
         elif cmd == 'PMCC' and t in _sim['corr']: _sim['corr'][t] = value
         elif cmd in ('PMGR', 'PMGG', 'PMGB') and t in _sim['gains']: _sim['gains'][t][('PMGR', 'PMGG', 'PMGB').index(cmd)] = _num(value)
-        if _SIM_STATE:
-            with open(_SIM_STATE, 'w') as f: json.dump({k: _sim[k] for k in ('ap', 'temp', 'gains', 'corr', 'dc')}, f)
+        sim_save()
 
 def interactive():
     """a person at a terminal who can type the password (NUL and pipes don't count)"""
@@ -649,23 +700,27 @@ def note_found(j):
     if mv: raise JvcError('a run on the projector at %s (%s) was cut off before its settings were restored. If this is the same projector at a new address, run `restore --from %s`; if not, `restore --not-from %s`.' % (mv[0], mv[1]['t'][:16], mv[0], mv[0]))
     f = found_pending() or {}
     if 'aperture' in f: print('NOTE: an earlier run did not finish; its note of how the projector was found is kept.'); return
-    _found_save(dict(f, t=now(), aperture=j.aperture(), temp=j.temp(), modes={}))
+    _found_save(dict(f, t=now(), aperture=j.aperture(), temp=j.temp(), profile=j.read('PMPR'), gamma=j.read('PMGT'), level=j.read('ISIL'), modes={}))
 def note_mode(j, code):
     """call in a custom mode before changing its Correction or gains"""
     f = found_pending()
-    if code not in f['modes']: f['modes'][code] = dict(correction=j.correction(), gains=j.gains()); _found_save(f)
+    if code not in f['modes']: f['modes'][code] = dict(correction=j.correction(), gains=j.gains(), offsets=j.offsets()); _found_save(f)
     return f['modes'][code]
 
 def _put(j, f, dynamic):
     if dynamic and 'dynamic' in f: j.set_dynamic(f['dynamic'])
     if 'aperture' not in f: return
+    j.put('PMPR', f.get('profile'), 'its Color Profile back')
     for code, m in f['modes'].items():
         j.set_temp(code)
         if m['correction']: j.set_correction(m['correction'])
         j.set_gains(m['gains'])
+        if m.get('offsets'): j.set_offsets(m['offsets'])
         if j.gains() != m['gains'] or (m['correction'] and j.correction() != m['correction']):
             raise JvcError('%s does not read back as it was found' % TEMP_NAMES.get(code, code))
     j.set_temp(f['temp']); j.set_aperture(f['aperture'])
+    j.put('PMGT', f.get('gamma'), 'its Gamma back'); j.put('ISIL', f.get('level'), 'its Input Level back')
+    if f.get('profile') and j.read('PMPR') != f['profile']: raise JvcError('the Color Profile does not read back as it was found')
     if j.temp() != f['temp'] or j.aperture() != f['aperture']: raise JvcError('the color temperature or aperture does not read back as it was found')
 
 def restore(j=None, dynamic=True):
@@ -673,8 +728,8 @@ def restore(j=None, dynamic=True):
     dynamic=False, between the steps: Dynamic Control stays off, and stays noted"""
     f = found_pending()
     if not f: print('Nothing to put back: the projector is as it was found.'); return
-    ok = False
-    if j:
+    ok = not ('aperture' in f or (dynamic and 'dynamic' in f))          # only the PGenerator is left: leave the projector alone
+    if j and not ok:
         try: _put(j, f, dynamic); ok = True
         except (JvcError, OSError): j.close()
     if not ok:
@@ -682,11 +737,14 @@ def restore(j=None, dynamic=True):
         try: _put(j2, f, dynamic)
         finally: j2.close()
     left = 'dynamic' in f and not dynamic
-    _found_save(dict(t=f['t'], dynamic=f['dynamic']) if left else None)
+    keep = {k: f[k] for k in (('dynamic', 'pgen') if not dynamic else ('pgen',)) if k in f}      # these stay as they are between the steps
+    _found_save(dict(keep, t=f['t']) if keep else None)
     if 'dynamic' in f: print('Dynamic Control stays off until the settings are restored.' if left else 'Dynamic Control is back on (%s).' % DYNAMIC.get(f['dynamic'], f['dynamic']))
     if 'aperture' in f: print('Settings put back and checked: aperture %d, color temperature %s%s' % (f['aperture'], TEMP_NAMES.get(f['temp'], f['temp']),
           ''.join('; %s: %sgains %s' % (TEMP_NAMES.get(c, c), 'Correction %s, ' % TEMP_NAMES.get(m['correction'], m['correction']) if m['correction'] else '', gstr(m['gains']))
-                  for c, m in f['modes'].items())))
+                  for c, m in f['modes'].items()) + ('; Color Profile %s' % PROFILES.get(f['profile'], f['profile']) if f.get('profile') else '')))
+    if dynamic and 'pgen' in f:
+        pgen_set(f['pgen']); _found_save(None); print('PGenerator put back to its own signal settings.')
 
 def put_back(j, keep):
     """at the end of a run, however it ended"""
@@ -705,6 +763,36 @@ def check_picture(st):
     """before anything is changed or read"""
     if st['dynamic_control'] not in ('0', None): raise JvcError('Dynamic Control is on. It dims the laser on black, so contrast would read far too high. Turn it off (`dynamic-off` does that, and `restore` turns it back on), then start again.')
     if st['signal'] == '0': raise JvcError('the projector has no signal. Put the receiver on the PGenerator\'s input, then start again.')
+
+def prepare(j, S, st, temp, step, ready, **more):
+    """the same for both baselines and the sweep: BT.2020, 0-255, the custom mode based on High Bright, gains and offsets 0"""
+    note_found(j)
+    prog('gaintest', detail='BT.2020, %s based on High Bright, gains and offsets 0' % TEMP_NAMES[temp])
+    if j.read('PMPR') != WIDE and not j.set('PMPR', WIDE):
+        print('  NOTE: the projector does not take Color Profile BT.2020 in this picture mode, so %s stays. Picture mode Natural has it.' % PROFILES.get(st['color_profile'], st['color_profile']))
+    lev = j.read('ISIL')
+    if lev is not None and lev != '1' and not j.set('ISIL', '1') and j.read('ISIL') != '3':
+        raise JvcError('its Input Level is %s and it will not change. Set it to Enhanced (0-255) in the menu: the patterns are 0 to 255.' % LEVELS.get(lev, lev))
+    j.set_temp(temp); was = note_mode(j, temp)      # the only mode whose gains, offsets or Correction are touched
+    if was['correction']: j.set_correction(HIGH_BRIGHT)
+    elif not ready:
+        raise JvcError('SET CORRECTION: the projector does not say what %s is based on, so the tool will not change it: it could not put it back. '
+                       'Set the Correction of %s to High Bright in the projector\'s menu, then run this again with --correction-ready.' % (TEMP_NAMES[temp], TEMP_NAMES[temp]))
+    j.set_gains([-1, -1, -1]); j.set_gains([0, 0, 0])   # shows gains can be changed, and leaves plain High Bright to start from
+    if was['offsets']: j.set_offsets([0, 0, 0])
+    else: print('  NOTE: the projector does not say what the offsets of %s are. Check that they are 0.' % TEMP_NAMES[temp])
+    now_ = dict(st, color_profile=j.read('PMPR')); sig = dict(input_level=j.read('ISIL'), signal_colorimetry=j.read('IFCM'), signal_color_space=j.read('IFXV'))
+    if sig['signal_colorimetry'] not in (None, '8', '9'): print('  NOTE: the projector does not see the signal as BT.2020 (it reads %s). Does something between it and the PGenerator change it?' % sig['signal_colorimetry'])
+    if sig['signal_color_space'] not in (None, '0'): print('  NOTE: the projector gets YCbCr, not RGB. Set the receiver to pass the PGenerator through unchanged.')
+    begin_run(S, step, now_, **sig, **more)
+    return now_
+
+def signal_back(j, st):
+    """after the PGenerator restarts, the picture can take a while"""
+    for _ in range(20):
+        if st['signal'] != '0' or SIM: return st
+        nap(1.5); st['signal'] = j.read('SC')
+    return st
 
 def check_laser(S, st):
     lc = st.get('laser_current')
@@ -776,21 +864,22 @@ def cmd_new(a):
     print('Next, meter on the screen: baseline --pos screen')
 
 def cmd_baseline(a):
-    S = load(); _sim['pos'] = a.pos; same_ccss(S)
+    S = load(); _sim['pos'] = a.pos; same_ccss(S); temp = MODES[a.mode]; first = S['baseline'].get('screen')
+    if a.pos == 'beam' and first and not first.get('color_profile'): sys.exit('The screen reading was made the old way, not in BT.2020. Start with the screen again.')
+    pgen_signal()
     prog('connect', detail=JVC_HOST)
     j = Jvc()
     try:
-        st = projector_state(j); check_picture(st); check_laser(S, st)
-        begin_run(S, 'baseline ' + a.pos, st)
-        prog('setup', detail='aperture 0, High Bright')
-        note_found(j)
-        j.set_temp(HIGH_BRIGHT)
+        st = signal_back(j, projector_state(j)); check_picture(st); check_laser(S, st)
+        prog('setup')
+        st = prepare(j, S, st, temp, 'baseline ' + a.pos, a.correction_ready)
+        if a.pos == 'beam' and first and first['color_profile'] != st['color_profile']: raise JvcError('the screen was read in Color Profile %s, and this is %s. Read the screen again.' % tuple(PROFILES.get(c, c) for c in (first['color_profile'], st['color_profile'])))
         moved = j.aperture() != 0
         j.set_aperture(0)
-        g = None                                  # High Bright has no gains
+        g = [0, 0, 0]
         nap(APERTURE_WAIT if moved else 2)
         m = Meter(a.pos); S['meter_' + a.pos] = m.name
-        try: r = measure(S, m, dict(step='baseline', pos=a.pos, ap=0, temp='09', gains=g), ['W', 'R', 'G', 'B'] * 2, stage='read')   # twice, averaged
+        try: r = measure(S, m, dict(step='baseline', pos=a.pos, ap=0, temp=temp, gains=g), ['W', 'R', 'G', 'B'] * 2, stage='read')   # twice, averaged
         finally: m.close(); blank(); save(S); log_csv(S)
     finally:
         try: put_back(j, a.keep)
@@ -799,11 +888,11 @@ def cmd_baseline(a):
     if a.pos == 'screen': S['baseline'].pop('beam', None)     # the pair is read back to back
     S.pop('fit', None)
     if S['sweep']: S.setdefault('earlier_sweeps', []).append(S['sweep']); S['sweep'] = {}
-    S['baseline'][a.pos] = dict(t=now(), gains=g, drift_pct=round(abs(W2[1] / W1[1] - 1) * 100, 2),
+    S['baseline'][a.pos] = dict(t=now(), gains=g, temp=temp, color_profile=st['color_profile'], drift_pct=round(abs(W2[1] / W1[1] - 1) * 100, 2),
                                 **{n: np.mean(r[n], 0).tolist() for n in 'WRGB'})
     save(S)
     b = S['baseline'][a.pos]
-    print('baseline, %s, aperture 0, High Bright' % a.pos)
+    print('baseline, %s, aperture 0, %s based on High Bright, gains 0, Color Profile %s' % (a.pos, TEMP_NAMES[temp], PROFILES.get(st['color_profile'], st['color_profile'])))
     for n in 'WRGB':
         v = b[n]; x, y = xy(v); print('  %s  x %.4f  y %.4f  Y %.3f' % (n, x, y, v[1]))
     print('  white moved %.2f%% between the first and last reading' % b['drift_pct'])
@@ -886,19 +975,12 @@ def cmd_sweep(a):
     tn = target_name()
     print('sweep in %s from High Bright to %s, diffuser correction from %s, %d apertures: %s' % (TEMP_NAMES[temp], tn, src, len(todo), gstr(todo)))
     S['target'] = list(TARGET)
+    pgen_signal()
     prog('connect', detail=JVC_HOST)
     j = Jvc(); m = None
     try:
-        st = projector_state(j); check_picture(st); check_laser(S, st)
-        begin_run(S, 'sweep', st, target=list(TARGET), correction=fit_id)
-        note_found(j)
-        prog('gaintest', detail=TEMP_NAMES[temp])
-        j.set_temp(temp); was = note_mode(j, temp)      # the only mode whose gains or Correction are touched
-        if was['correction']: j.set_correction(HIGH_BRIGHT)
-        elif not a.correction_ready:
-            raise JvcError('SET CORRECTION: the projector does not say what %s is based on, so the tool will not change it: it could not put it back. '
-                           'Set the Correction of %s to High Bright in the projector\'s menu, then run the sweep with --correction-ready.' % (TEMP_NAMES[temp], TEMP_NAMES[temp]))
-        j.set_gains([-1, -1, -1]); j.set_gains([0, 0, 0])   # shows gains can be changed, and leaves plain High Bright to start from
+        st = signal_back(j, projector_state(j)); check_picture(st); check_laser(S, st)
+        st = prepare(j, S, st, temp, 'sweep', a.correction_ready, target=list(TARGET), correction=fit_id)
         m = Meter('beam')
         if fit.get('meter') and fit['meter'] != m.name:
             raise MeterError('the diffuser correction was made with another meter (%s). Do the screen and beam readings again with this one (%s).' % (fit['meter'], m.name))
@@ -996,7 +1078,9 @@ def cmd_restore(a):
     if a.source and not found_settle(a.source, True): sys.exit('There is no note for %s.' % a.source)
     mv = found_moved()
     if mv: print('NOTE: a run on the projector at %s was cut off. If this is the same one at a new address: restore --from %s' % (mv[0], mv[0]))
-    blank(); restore()
+    f = found_pending() or {}
+    if 'pgen' not in f: blank()
+    restore(); blank()
 
 # ---------------------------------------------------------------- report
 BG, INK, SUB, DIM, GR = '#0e1116', '#f4f6f9', '#a3acb9', '#7f8a99', '#242a33'
@@ -1076,9 +1160,9 @@ def cmd_report(a):
     else: fit = '<p class="f">Correction from %s.</p>' % S.get('fit_used', {}).get('source', 'an earlier session')
     leg = lambda items: '<div class="leg">' + ''.join(f'<span><b class="k" style="background:{c}"></b>{n}</span>' for c, n in items) + '</div>'
     css = f'''*{{box-sizing:border-box}}body{{margin:0;background:{BG};color:{INK};font-family:"Segoe UI",sans-serif;padding:48px 60px;width:1600px}}h1{{font-size:44px;margin:0 0 8px;font-weight:700}}p{{margin:0;color:{SUB};font-size:20px;line-height:1.45}}h2{{font-size:25px;margin:34px 0 4px;font-weight:600}}.leg{{display:flex;gap:30px;margin:10px 0 8px;font-size:18px;color:{INK}}}.leg span{{display:flex;align-items:center;gap:10px}}b.k{{width:26px;height:6px;border-radius:3px;display:inline-block}}.r{{display:flex;justify-content:space-between}}svg{{display:block;font-family:"Segoe UI",sans-serif}}table{{border-collapse:collapse;font-size:17px;margin-top:8px;font-variant-numeric:tabular-nums}}td,th{{padding:8px 14px;text-align:right;color:{SUB};font-weight:400;border-bottom:1px solid {GR}}}td:first-child,th:first-child{{text-align:left;color:{INK}}}.f{{font-size:16px;margin-top:10px}}'''
-    temp = TEMP_NAMES.get(W['temp'], '')
+    temp = TEMP_NAMES.get(W['temp'], ''); prof = F[str(aps[0])].get('color_profile')
     html = f'''<meta charset="utf-8"><style>{css}</style><h1>JVC {S.get('model', '')} at every lens aperture</h1>
-<p>LD Power 100, gains changed in {temp} from High Bright, white calibrated to {target_name(W['target'])} with Gain red, green and blue at each aperture. 10% window, {S.get('meter', 'meter')} in the beam with its diffuser, {'no correction file' if S['ccss'] == 'none' else 'CCSS ' + S['ccss']} plus a diffuser correction made against the screen.{' SIMULATED DATA.' if S.get('sim') else ''}</p>
+<p>LD Power 100, Color Profile {PROFILES.get(prof, prof)}, gains changed in {temp} from High Bright, white calibrated to {target_name(W['target'])} with Gain red, green and blue at each aperture. 10% window, {S.get('meter', 'meter')} in the beam with its diffuser, {'no correction file' if S['ccss'] == 'none' else 'CCSS ' + S['ccss']} plus a diffuser correction made against the screen.{' SIMULATED DATA.' if S.get('sim') else ''}</p>
 <h2>Contrast, full white window against full black</h2>{con}
 <h2>Contrast against brightness, one dot per aperture</h2>{trade}
 <div class="r"><div><h2>{lname}</h2>{light}</div>
@@ -1113,7 +1197,9 @@ def main():
     p = sub.add_parser('check'); p.add_argument('--meter', choices=POS_FLAGS)
     p = sub.add_parser('new'); p.add_argument('name')
     p = sub.add_parser('baseline'); p.add_argument('--pos', choices=POS_FLAGS, required=True)
-    p.add_argument('--keep', action='store_true', help='leave aperture 0 and High Bright set afterwards')
+    p.add_argument('--mode', choices=tuple(MODES), default='custom1', help='the custom color temperature to read High Bright in')
+    p.add_argument('--correction-ready', action='store_true', help="that mode's Correction is already High Bright (when the projector will not say)")
+    p.add_argument('--keep', action='store_true', help='leave aperture 0 and the rest set afterwards')
     p = sub.add_parser('sweep'); p.add_argument('--mode', choices=tuple(MODES), default='custom1',
                                                        help='the one color temperature whose gains are changed, based on High Bright')
     p.add_argument('--correction-ready', action='store_true', help="that mode's Correction is already High Bright (when the projector will not say)")

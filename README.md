@@ -80,10 +80,25 @@ The app runs `sweeper.py` for each step, so everything below also works from a c
 Any setting can also be given as an environment variable: `SWEEP_` and the name in capitals, such as
 `SWEEP_PROJECTOR`. `SWEEP_SIM=1` runs everything against a simulated projector and meter, for testing; it keeps its sessions in `sessions-sim`.
 
+## What it sets by itself
+
+The same for both baselines and the sweep, so everything is measured in one state:
+
+| Where | Setting |
+|---|---|
+| PGenerator | RGB, full range (0-255), BT.2020, SDR |
+| Projector | Color Profile BT.2020 (the widest without a filter), Input Level Enhanced (0-255) |
+| Projector | Color Temp Custom1 or Custom2, Correction High Bright, gains 0 0 0, offsets 0 0 0 |
+
+The gains then change at each aperture of the sweep, aperture 0 included. The projector's own settings go
+back after every step. The PGenerator and Dynamic Control stay changed between the steps, and go back
+when the sweep is finished, on *Restore settings* or Stop, or when the app closes. The tool notes what the
+projector says it receives, and warns if it isn't BT.2020 in RGB.
+
 ## How it works
 
-1. **Screen baseline.** Meter on the screen (spotread `-p`). The tool sets aperture 0 and Color Temp
-   High Bright, then reads a 10% white, red, green and blue, twice each.
+1. **Screen baseline.** Meter on the screen (spotread `-p`). The tool sets aperture 0 and the
+   settings above, then reads a 10% white, red, green and blue, twice each.
 2. **Beam baseline.** Move the meter into the beam facing the lens, diffuser over the sensor
    (spotread `-a`). The same eight readings.
 3. **Fit.** From the two baselines the tool makes one 3x3 correction that turns a diffuser reading into
@@ -109,7 +124,7 @@ Any setting can also be given as an environment variable: `SWEEP_` and the name 
    (`sessions/projector-as-found.json`), so the next run or `restore` still can. `--keep` leaves the
    last settings in place until `restore`.
 
-The tool changes only the aperture, Color Temp, and the Correction and gains of the one mode you choose.
+The tool changes only the settings listed above, and the gains and offsets of the one mode you choose.
 It checks each change by reading it back: the projector ignores what it won't take, without saying so.
 It never touches the laser current and saves nothing to the projector's calibration memory.
 
@@ -117,7 +132,7 @@ It never touches the laser current and saves nothing to the projector's calibrat
 
 - Projector at **LD Power 100**, and on for 15 to 20 minutes (recommended). The tool says so if the
   light is still changing during a baseline, or if the laser current changes during a session.
-- Picture mode Natural, Color Profile BT.709, gamma 2.4, Dynamic Control off. `check` shows them. If
+- Picture mode Natural, gamma 2.4. The rest is set for you (see below). If
   Dynamic Control is on, the app offers to turn it off, and turns it back on when the sweep is finished
   or you close the app. The tool won't measure without a signal.
 - Receiver on input **PGen**.
@@ -154,8 +169,8 @@ Each session has a folder in `sessions`. Nothing in it is ever deleted by the to
 | `results.csv` | One line per aperture: contrast, nits, lux, gains, white error, and the red, green and blue points |
 | `session.json` | Everything the app itself needs |
 
-The red, green and blue readings go through the Color Profile in use. To see what the aperture does to
-the projector's own gamut, sweep with Color Profile Off.
+The red, green and blue readings are taken in Color Profile BT.2020, which is wider than the projector,
+so they show close to its own gamut.
 
 ## Placing the meter
 
