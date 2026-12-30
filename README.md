@@ -182,8 +182,8 @@ so they show close to its own gamut.
   Step 2 shows live lux while you place it (`baseline --pos beam --aim` on the command line). Get it as
   bright as the meter takes: black at the closed apertures is thousands of times darker, and with too
   little light the meter can only count single pulses, so contrast comes out in coarse steps. The
-  gauge aims for 70 to 90% of the i1 Display Pro's limit in ArgyllCMS, roughly 26,000 to 33,000 lux on
-  this light; from 10,000 lux the dark readings should hold up. X-Rite rates the meter to 5,000 lux, so
+  gauge aims for 10,000 to 15,000 lux. X-Rite rates the i1 Display Pro to 5,000 lux; in practice it has
+  stayed accurate to about 15,000. ArgyllCMS itself only stops near 36,000, which is no promise, so
   the tool checks that red, green and blue still add up to white, as they do on the screen, and says so
   if they don't. A contrast marked ≈ is one where black was still at the meter's limit.
   The beam baseline is the brightest case, so if it reads, the sweep will too. **Leave the meter where

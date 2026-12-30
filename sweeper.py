@@ -552,17 +552,17 @@ def projector_state(j):
 class MeterError(RuntimeError): pass
 class Cancelled(Exception): pass
 
-# How close the i1 Display Pro is to its limit in the beam. ArgyllCMS (3.5.0, i1d3.c) refuses a reading once a sensor
-# passes 250 kHz. The matrix is the one it uses for the diffuser, read from one meter; others differ by a few percent,
-# which the margin below the limit covers. X-Rite itself rates the meter to 5,000 lux; see check_linear().
+# How much light the i1 Display Pro should get in the beam. X-Rite rates it to 5,000 lux; in practice it has stayed accurate
+# to about 15,000. ArgyllCMS (3.5.0, i1d3.c) refuses a reading only once a sensor passes 250 kHz, about 36,000 lux on this
+# light. The matrix is the one it uses for the diffuser, read from one meter; it guards light of other colors.
 I1D3_HZ_TO_XYZ = np.array([[.191664, -.115401, .091375], [.072277, .091610, .003967], [-.001643, .003309, .439573]])
 I1D3_MAX_HZ = 250000
-AIM_LOW, AIM_BEST, AIM_HIGH = .70, .80, .90     # of the limit: where the meter should be
-AIM_ENOUGH = 10000                              # lux on open white from which the darkest blacks still read well
+ACCURATE_LUX = 15000
+AIM_LOW, AIM_BEST = 2 / 3, .87                  # of that: from 10,000 lux on open white the darkest blacks still read well
 def lux_limit(name, xyz):
-    """the most lux this meter takes for light of this color; None for a meter this is not known for"""
+    """the most lux this meter reads accurately, for light of this color; None for a meter this is not known for"""
     if 'i1 DisplayPro' not in name and not SIM: return None
-    return float(xyz[1] * I1D3_MAX_HZ / max(np.linalg.solve(I1D3_HZ_TO_XYZ, xyz).max(), 1e-9))
+    return min(ACCURATE_LUX, float(.9 * xyz[1] * I1D3_MAX_HZ / max(np.linalg.solve(I1D3_HZ_TO_XYZ, xyz).max(), 1e-9)))
 def aim(S, m, j, ctx):
     """live lux while the meter is moved, until `go` (or Enter) comes in; `cancel` or the end of input stops"""
     words = queue.Queue()

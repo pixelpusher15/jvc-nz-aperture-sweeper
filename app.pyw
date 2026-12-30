@@ -1091,29 +1091,28 @@ class App(tk.Tk):
     def aim_show(self, lux, limit, state):
         if getattr(self, 'aim', None) == 'sent': return         # Measure or Cancel was pressed: these are the last few lines
         if not getattr(self, 'aim', None): self.aim_open()
-        A = self.aim; lo, best, hi = sweeper.AIM_LOW, sweeper.AIM_BEST, sweeper.AIM_HIGH; p = lux / limit if limit else 0
+        A = self.aim; lo, best, hi, full = sweeper.AIM_LOW, sweeper.AIM_BEST, 1, 1.3; p = lux / limit if limit else 0
         if state == 'bright': text, col = 'Too bright for the meter. Move it back.', RED
         elif state == 'diffuser': text, col = 'Turn the diffuser over the sensor.', AMBER
         elif not limit: text, col = 'Get as much light on it as you can, short of too bright.', INK
-        elif p > hi: text, col = 'Too close to the limit. Move it back a little.', RED
+        elif p > hi: text, col = 'Too much light to be accurate. Move it back a little.', RED
         elif p >= lo: text, col = 'That\'s it. Hold it there.', GREEN
         else:
             text = 'Closer. Try about %d%% of this distance from the lens.' % max(5, 5 * round(20 * math.sqrt(p / best))) if p > .005 else 'Hardly any light. Is it in the white window, facing the lens?'
             col = AMBER
-            if lux >= sweeper.AIM_ENOUGH: text = text.replace('Closer. Try', 'This will do. Closer is better: try'); col = INK
         ok = state == 'ok'
         if ok: A['best'] = max(A['best'], lux)
         A['lux'].configure(text='{:,}'.format(lux) if ok else '—'); A['say'].configure(text=text, foreground=col)
-        A['peak'].configure(text='highest so far\n{:,}'.format(A['best']) if A['best'] else ''); A['go'].configure(state='normal' if ok and p <= 1 else 'disabled')
+        A['peak'].configure(text='highest so far\n{:,}'.format(A['best']) if A['best'] else ''); A['go'].configure(state='normal' if ok else 'disabled')
         c = A['bar']; c.delete('all'); w = 540
         if limit: A['limit'] = limit
         limit = A.get('limit')
         if limit:
-            c.create_image(0, 0, image=rimg(w, 20, 6, LINE), anchor='nw'); c.create_rectangle(w * lo, 0, w * hi, 20, fill='#1d5a2c', width=0)
-            n = w if state == 'bright' else int(w * min(p, 1))
+            c.create_image(0, 0, image=rimg(w, 20, 6, LINE), anchor='nw'); c.create_rectangle(w * lo / full, 0, w * hi / full, 20, fill='#1d5a2c', width=0)
+            n = w if state == 'bright' else int(w * min(p / full, 1))
             if n >= 14: c.create_image(0, 4, image=rimg(n, 12, 5, col if col != INK else ACCENT), anchor='nw')
-            for v, t in ((lo, '{:,}'.format(round(limit * lo, -2))), (hi, '{:,}'.format(round(limit * hi, -2)))): c.create_text(w * v, 34, text=t.replace('.0', ''), fill=DIM, font=(F, 9))
-            c.create_text(w, 34, text='limit', fill=DIM, font=(F, 9), anchor='e'); c.create_text(0, 34, text='0', fill=DIM, font=(F, 9), anchor='w')
+            for v, t in ((lo, '{:,}'.format(round(limit * lo, -2))), (hi, '{:,}'.format(round(limit * hi, -2)))): c.create_text(w * v / full, 34, text=t.replace('.0', ''), fill=DIM, font=(F, 9))
+            c.create_text(0, 34, text='0', fill=DIM, font=(F, 9), anchor='w')
 
     def aim_send(self, word):
         try: self.proc.stdin.write(word + '\n'); self.proc.stdin.flush()
