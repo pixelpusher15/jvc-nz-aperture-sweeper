@@ -4,16 +4,26 @@ A Windows app that measures a JVC laser projector at every lens aperture, 0 to -
 calibrates white, then records brightness, contrast, the gains it took and the color of red, green and
 blue, so you can pick the aperture with the balance you like.
 
+> [!WARNING]
+> **This app has not been fully tested. Use it at your own risk. There is no warranty of any kind.**
+>
+> It changes settings on your projector and PGenerator while it measures, and is made to put them back, but
+> that cannot be promised. Write down the picture settings you care about first. Earlier versions did two
+> full runs on a DLA-NZ500. The newest parts, among them the color filter, switching picture modes, putting
+> LD Power and Dynamic Control back, and the search for where the gains start to work, have only been tested
+> on a simulator. Nobody has run it on a DLA-NZ700 yet. It is not made or supported by JVC.
+
 ![The app with a finished sweep of a DLA-NZ500](docs/screenshot.png)
 
-It talks straight to the projector and the PGenerator over your network, sets both up by itself, and puts
-them back the way it found them. Nothing else is needed: no home automation, no JVC software.
+It talks straight to the projector and the PGenerator over your network, sets both up by itself, and is made
+to put them back the way it found them. Nothing else is needed: no home automation, no JVC software.
 
 | Projector | |
 |---|---|
-| DLA-NZ500, RS1200 | Two full runs on a real one |
+| DLA-NZ500, RS1200 | Two full runs on a real one, with earlier versions |
 | DLA-NZ700, RS2200 | Same network commands and the same settings. Supported, but **nobody has run it on one yet**: please open an issue and say how it went |
 | NZ7, NZ8, NZ9, NZ800, NZ900 | They use the same commands. Not tested |
+| Any other | Refused: the app changes nothing on a model it doesn't know |
 
 **The NZ700's color filter.** You choose whether to measure with it out of the light or in it, at the top of
 the app (it only shows for models that have one). Out is *Color Profile BT.2020 (Normal)*, in is *BT.2020
@@ -35,7 +45,7 @@ switches with it if both are on your computer, and its own session. The report s
 
 Download this page's files (*Code*, then *Download ZIP*), unzip them, and double-click **Start Aperture
 Sweeper**. The app gets the Python packages it needs with one click, then opens its setup window and looks
-for the projector and the PGenerator on your home network:
+for the projector and the PGenerator on the networks this computer is on:
 
 | Line | What the app does |
 |---|---|
@@ -71,9 +81,12 @@ contrast chart, and a table of every aperture's gains, white error, contrast and
 - **Password:** if the projector has a network password, the app asks for it in a small box the first
   time it needs it, or in the setup window. Once the projector accepts it, it is kept in
   your system's password store and you are not asked again.
-- **Stop** ends a step at once and puts the projector back as it was found. Closing the window does the
-  same. If that isn't possible (the projector lost its network, the computer crashed), the app offers to
-  do it the next time it opens, and *Restore settings* does it any time.
+- **Stop** ends a step at once and puts everything back. Closing the window does the same.
+- **If something goes wrong in the middle** (the projector lost its network, the computer crashed), how
+  everything was is noted, and the app offers to restore it the next time it opens. You can also keep the
+  settings as they are then. It won't measure until you have chosen. *Restore settings* does it any time.
+- **Leave the remote alone during a run.** If the picture mode or Color Temp is changed on the projector, the
+  app stops rather than write to the wrong one.
 
 The app runs `sweeper.py` for each step, so everything below also works from a command line.
 
@@ -112,9 +125,14 @@ The same for both baselines and the sweep, so everything is measured in one stat
 Each picture mode has its own settings; both modes get theirs back.
 
 The gains then change at each aperture of the sweep, aperture 0 included. The projector's own settings go
-back after every step. The PGenerator, LD Power and Dynamic Control stay changed between the steps, and go back
-when the sweep is finished, on *Restore settings* or Stop, or when the app closes. The tool notes what the
-projector says it receives, and warns if it isn't BT.2020 in RGB.
+back after every step. The PGenerator, LD Power and Dynamic Control (off while measuring) stay changed between
+the steps, and go back when the sweep is finished, on *Restore settings* or Stop, or when the app closes. The
+tool notes what the projector says it receives, and warns if it isn't BT.2020 in RGB.
+
+Before it changes anything, the tool notes how it was, and with which picture mode, in
+`sessions/projector-as-found.json`. Something it can't read, it doesn't change. If that note is damaged, it
+stops and says so. Only one copy of the app can change things at a time, and the white window is taken down if
+placing the meter is left open for 15 minutes.
 
 ## How it works
 
@@ -142,13 +160,13 @@ projector says it receives, and warns if it isn't BT.2020 in RGB.
    At the first aperture it also reads red, green and blue once in the sweep's color temperature. The
    gain math only needs the primaries' colors, and those don't change with aperture or gain.
    Each aperture starts from the gains the one before it ended on.
-5. **Restore.** Every run notes the aperture and color temperature before its first change, and the gain
-   mode's own Correction and gains before touching them. When the run ends, or stops with an error, it
-   puts them back and reads each one to check. If it can't, it says so and keeps the note
-   (`sessions/projector-as-found.json`), so the next run or `restore` still can. `--keep` leaves the
-   last settings in place until `restore`.
+5. **Restore.** When a run ends, or stops with an error, everything goes back in the picture mode it came from,
+   and each setting is read back to check. If one can't be put back, the others still are, the tool says so and
+   keeps the note, so `restore` can try again. `restore --forget` keeps the settings as they are now instead.
+   `--keep` leaves the last settings in place until `restore`.
 
-The tool changes only the settings listed above, and the gains and offsets of the one mode you choose.
+The tool changes only the settings listed above, the aperture, and the gains and offsets of the one mode you
+choose. Gamma is put back if it changed along with something else.
 It checks each change by reading it back: the projector ignores what it won't take, without saying so.
 It saves nothing to the projector's calibration memory.
 
@@ -192,7 +210,7 @@ In this run red's gain reads 0 from -11 to -15. That was a mistake since fixed: 
 
 ## What is saved
 
-Each session has a folder in `sessions`. Nothing in it is ever deleted by the tool.
+Each session has a folder in `sessions`. No measurement is ever deleted by the tool.
 
 | File | What is in it |
 |---|---|
@@ -253,7 +271,7 @@ is installed; `report.html` opens in any browser.
 | `fit` | The diffuser correction, with how far the diffuser moves each color |
 | `sweep [--mode custom1\|custom2] [--white x,y] [--apertures 0,-1,-2] [--redo] [--keep]` | Calibrate white and measure contrast at each aperture. Apertures already done to the same target in the same mode are skipped unless `--redo` |
 | `report` | `results.csv`, `report.html` and `report.png` in the session folder |
-| `restore [--from ADDRESS] [--not-from ADDRESS]` | Puts the projector back as it was found, if a run could not. `--from`: its address has changed since then. `--not-from`: the run cut off at that address was on another projector |
+| `restore [--from ADDRESS] [--not-from ADDRESS] [--forget]` | Puts the projector back as it was found, if a run could not. `--from`: its address has changed since then. `--not-from`: the run cut off at that address was on another projector |
 | `password [--forget]` | Enter or change the projector's network password, or remove the saved one |
 
 Sessions are saved in `sessions/<name>/` next to the script (git leaves that folder out): every raw
@@ -262,3 +280,7 @@ correction is also kept as `sessions/diffuser_correction.json`; a later sweep in
 if that session has no baselines of its own. It belongs to the correction file and meter it was made
 with: with another of either, the baselines have to be done again. Reading a baseline again makes the
 correction and sweep built on the old one void (the old sweep stays in `session.json`). The `sessions` setting puts them somewhere else.
+
+## License
+
+[MIT](LICENSE): use it, change it and share it freely, with the credit kept and without any warranty.

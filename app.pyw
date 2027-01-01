@@ -461,7 +461,8 @@ class Setup:
         t = self.rows['ccss']['top']
         self.l_ccss = lab(t, '', wraplength=320, justify='left'); self.l_ccss.pack(side='left', pady=7)
         RoundButton(t, 'Choose…', self.choose_ccss).pack(side='right')
-        bb = tk.Frame(f, bg=CARD); bb.pack(fill='x', pady=(24, 0))
+        lab(f, 'Not fully tested. Use at your own risk, with no warranty. Not made or supported by JVC.', 'Card.Dim.TLabel').pack(anchor='w', pady=(20, 0))
+        bb = tk.Frame(f, bg=CARD); bb.pack(fill='x', pady=(12, 0))
         self.b_save = RoundButton(bb, 'Save', self.save, kind='primary'); self.b_save.pack(side='right')
         RoundButton(bb, 'Later' if first else 'Cancel', d.destroy).pack(side='right', padx=8)
         d.bind('<Escape>', lambda *_: d.destroy())
@@ -645,9 +646,16 @@ class App(tk.Tk):
         self.build(); self.update_idletasks(); calm_resize(self); dark_title(self); self.after(60, lambda: dark_title(self))
         self.load_settings(); self.refresh()
         self.after(100, self.pump); self.after(1000, self.tick); self.after(80, self.spin)
-        if self.setup_missing(): self.after(400, lambda: self.open_settings(first=True))
-        else: self.after(500, lambda: self.check(quiet=True))
+        self.after(400, self.begin)
         self.protocol('WM_DELETE_WINDOW', self.on_close)
+
+    def begin(self):
+        """the risk first, once; nothing is contacted before that"""
+        if not read_config().get('risk_accepted') and not sweeper.SIM:
+            if self.ask('Before you use this', RISK, ('Quit', 'I understand, go on'), 'warn') != 'I understand, go on': self.destroy(); return
+            self.write_config(risk_accepted=dt.datetime.now().strftime('%Y-%m-%d'))
+        if self.setup_missing(): self.open_settings(first=True)
+        else: self.check(quiet=True)
 
     # ------------------------------------------------------------ layout
     def build(self):
@@ -854,7 +862,11 @@ class App(tk.Tk):
 
     def set_up(self, ask=True):
         """True if ready to measure; otherwise opens the setup window"""
-        if not self.setup_missing(): return self.same_projector() if ask else True
+        if not self.setup_missing():
+            if not ask: return True
+            if not self.same_projector(): return False
+            if self.left_over(): self.offer_restore(); return False            # never measure on top of settings that are not back
+            return True
         self.open_settings(); return False
 
     def open_settings(self, first=False):
@@ -915,7 +927,7 @@ class App(tk.Tk):
         if step and self.running != step:                       # a fresh start of this step (not its next command)
             self.steps[step].reset(); self.ap_times = []
         self.args = args; self.running = step; self.refresh()
-        if args[0] in ('baseline', 'sweep'): self.mine = True        # what it leaves changed between the steps is meant to be
+        if args[0] in ('baseline', 'sweep', 'dynamic-off'): self.mine = True        # what it leaves changed between the steps is meant to be
         self.say('\n› ' + ' '.join(args), 'cmd')
         env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
         self.proc = subprocess.Popen([PY, os.path.join(HERE, 'sweeper.py'), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -989,7 +1001,7 @@ class App(tk.Tk):
         if self.stopped:
             if step: self.steps[step].finish(False)
             self.refresh()
-            if sweeper.found_pending(): self.mine = False; self.run(['restore'])
+            if self.not_back(): self.mine = False; self.run(['restore'])
             return
         if code == 0:
             if step and self.proj and self.proj[0] != 'ok': self.proj = None        # it answers again
@@ -1045,13 +1057,14 @@ class App(tk.Tk):
     def on_close(self):
         if self.busy and not self.quiet and not self.dialog('Quit', 'A step is running. Stop it, restore the projector\'s settings and quit?', ('Keep going', 'Quit'), 'warn'): return
         if self.proc: self.stopped = True; self.kill()
-        if sweeper.found_pending():
-            self.pill.configure(text='Restoring settings…', colors=(ACCENT_D, ACCENT_D, '#9cc5f5')); self.update_idletasks()
-            try: subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=120, env=dict(os.environ, PYTHONIOENCODING='utf-8'), stdin=subprocess.DEVNULL, capture_output=True)
+        f = self.not_back()
+        if f and 'broken' not in f and self.mine:              # what this session changed; an older note waits for the owner's answer
+            self.pill.configure(text='Restoring settings…', colors=(ACCENT_D, ACCENT_D, '#9cc5f5')); self.update_idletasks(); out = ''
+            try: r = subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=240, env=dict(os.environ, PYTHONIOENCODING='utf-8'), stdin=subprocess.DEVNULL, capture_output=True); out = r.stdout + r.stderr
             except subprocess.TimeoutExpired: pass
-            if sweeper.found_pending():
-                self.dialog('Settings not restored', 'The projector did not answer, so it still has the settings it was measuring with. Its own are noted: open this app again '
-                            'when the projector is on and it will offer to restore them.', kind='error')
+            if self.not_back():
+                why = error_line(out.decode('utf-8', 'replace').splitlines())[1] if out else ''
+                self.dialog('Settings not restored', 'Not everything is back the way it was found%s\n\nIt is all noted: turn the projector and the PGenerator on, open this app again, and it will offer to restore it.' % (': ' + why if why else '.'), kind='error')
         self.destroy()
 
     # ------------------------------------------------------------ the steps
@@ -1077,17 +1090,25 @@ class App(tk.Tk):
         def off(): self.mine = True; self.proj = None; (then or (lambda: self.check(quiet=True)))()
         self.run(['dynamic-off'], off)
 
+    def not_back(self):
+        """the note of settings that are not back yet; with 'broken' if it is there but cannot be read"""
+        try: return sweeper.found_pending()
+        except sweeper.JvcError as e: return dict(t='', broken=str(e))
+    def moved(self):
+        try: return sweeper.found_moved()
+        except sweeper.JvcError: return None
+
     def left_over(self):
-        """the note of a run that was cut off (not Dynamic Control, turned off here and wanted off)"""
-        f = sweeper.found_pending()
-        return f if f and ('aperture' in f or not self.mine) else None
+        """the note of a run that was cut off (not what this session changed and wants to stay changed between the steps)"""
+        f = self.not_back()
+        return f if f and ('aperture' in f or 'broken' in f or not self.mine) else None
 
     def offer_later(self):
-        if (self.left_over() or sweeper.found_moved()) and not self.offered: self.offered = True; self.after(200, self.offer_restore)
+        if (self.left_over() or self.moved()) and not self.offered: self.offered = True; self.after(200, self.offer_restore)
 
     def same_projector(self):
         """a run was cut off at another address: is it this projector? False only if that is left open"""
-        mv = sweeper.found_moved()
+        mv = self.moved()
         if not mv: return True
         a = self.ask('Is this the same projector?', 'A run on %s was cut off before the projector got its settings back. The projector was at %s then; now it is at %s.'
                      % (mv[1]['t'][:16], mv[0], sweeper.JVC_HOST), ('Not now', 'Another projector', 'The same one'), 'warn')
@@ -1095,11 +1116,18 @@ class App(tk.Tk):
         return False
 
     def offer_restore(self):
-        """an earlier run was cut off before the projector was put back"""
+        """an earlier run was cut off before everything was put back: the owner decides"""
         if self.busy or not self.same_projector(): return
         f = self.left_over()
-        if f and self.dialog('Restore the projector\'s settings?', 'A run on %s did not finish, so this is not back yet: %s.' % (f['t'][:16], 'the settings it was measuring with' if 'aperture' in f else 'Dynamic Control, LD Power or the PGenerator\'s signal'),
-                                               ('Not now', 'Restore'), 'warn'): self.do_restore()
+        if not f: return
+        if 'broken' in f:
+            if self.ask('The settings note cannot be read', 'The app noted how your projector was set before it changed anything, and that note is damaged, so it cannot put the settings back by itself. Check your picture settings. The note is kept if you go on.',
+                        ('Not now', 'Go on without it'), 'error') == 'Go on without it': self.run(['restore', '--forget'])
+            return
+        a = self.ask('Restore the projector\'s settings?', 'A run on %s did not finish, so this is not back yet: %s.\n\nIf you have set the projector up again since, keep the settings as they are now.' % (f.get('t', '')[:16], 'the settings it was measuring with' if 'aperture' in f else 'Dynamic Control, LD Power or the PGenerator\'s signal'),
+                     ('Not now', 'Keep as they are now', 'Restore'), 'warn')
+        if a == 'Restore': self.do_restore()
+        elif a == 'Keep as they are now': self.run(['restore', '--forget'])
 
     def session_cmds(self, new_if):
         """start a session when needed"""
@@ -1186,14 +1214,13 @@ class App(tk.Tk):
         except (ValueError, AssertionError):
             self.dialog('Target white', 'The target white is two numbers, x and y, like 0.3127 and 0.3290 for D65.'); return
         def done():
-            if sweeper.found_pending(): self.mine = False; self.run(['restore'], finished)      # Dynamic Control back on
-            else: finished()
+            self.mine = False; finished()
         def finished():
             if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector has its own settings back.'
                            % sweeper.target_name([x, y]), ('Close', 'Open report')):
                 self.open_report()
         self.chain(self.session_cmds(lambda S: not S or len(sweeper.matching(S)) == len(APS)) +
-                   [['sweep', '--white', '%.4f,%.4f' % (x, y), *self.mode_args()], ['report']], done, step=3)
+                   [['sweep', '--white', '%.4f,%.4f' % (x, y), *self.mode_args()], ['restore'], ['report']], done, step=3)
 
     def do_restore(self):
         self.mine = False; self.run(['restore'], lambda: self.check(quiet=True))
@@ -1256,7 +1283,7 @@ class App(tk.Tk):
             self.l_corr.configure(text='Uses the saved correction from %s. For nits on screen, do steps 1 and 2 first.' % made)
         else: self.l_corr.configure(text='Needs step 2 first.' if 'screen' in B else 'Needs steps 1 and 2 first.')
         self.b_open.configure(state='normal' if report and not busy else 'disabled')
-        self.b_restore.configure(state='normal' if sweeper.found_pending() and not busy else 'disabled')
+        self.b_restore.configure(state='normal' if self.not_back() and not busy else 'disabled')
         self.b_stop.configure(state='normal' if busy else 'disabled'); self.b_settings.configure(state='disabled' if busy else 'normal')
         f0, fl = F.get('0'), F.get(str(APS[-1]))
         tile = lambda k, v, n='': (self.tiles[k][0].configure(text=v), self.tiles[k][1].configure(text=n))
@@ -1324,5 +1351,11 @@ class App(tk.Tk):
         self.log.configure(state='normal'); self.log.insert('end', text + '\n', tag or ()); self.log.see('end'); self.log.configure(state='disabled')
 
 
+RISK = ('This app has not been fully tested. It changes settings on your projector and PGenerator while it measures, and is made to put them back, '
+        'but that cannot be promised. Write down the picture settings you care about before you start.\n\nYou use it at your own risk. It comes with no warranty of any kind. It is not made or supported by JVC.')
+
 if __name__ == '__main__':
+    ONE = ctypes.WinDLL('kernel32', use_last_error=True).CreateMutexW(None, False, 'JVC NZ Aperture Sweeper') if os.name == 'nt' else None
+    if ONE and ctypes.get_last_error() == 183:
+        w = tk.Tk(); w.withdraw(); from tkinter import messagebox; messagebox.showinfo('JVC NZ Aperture Sweeper', 'The app is open already.'); sys.exit()
     App().mainloop()
