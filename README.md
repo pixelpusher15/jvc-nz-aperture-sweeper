@@ -179,8 +179,8 @@ as they were for the two baselines. With a correction saved from an earlier sess
 moved since, so nits are left out and light is shown as a share of aperture 0. Contrast is the
 projector's own: light in the room lowers it on the screen.
 
-*Contrast against brightness* (in the app and the report) puts one dot per aperture, to pick the
-balance you like.
+*Contrast vs. brightness*, in the app and the report, shows what each aperture costs in light and gives in
+contrast.
 
 ## The report
 

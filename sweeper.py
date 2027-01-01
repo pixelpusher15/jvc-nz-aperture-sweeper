@@ -1277,7 +1277,8 @@ def chart(w, h, xs, series, lo, hi, step, fmt='{:,.0f}', labels=None):
 def span(v, n):
     """(low, high, step) of an axis that fits these values, not starting at 0: for dots, where the distances matter"""
     lo, hi = min(v), max(v); d = max(hi - lo, abs(hi) * .02, 1e-6) * 1.15; e = 10 ** math.floor(math.log10(d)) / 10
-    s = next(m * e for m in (1, 2, 2.5, 5, 10, 20, 25, 50, 100) if d / (m * e) <= n - .5); return s * math.floor(lo / s), s * math.ceil(hi / s), s
+    s = next(m * e for m in (1, 2, 2.5, 5, 10, 20, 25, 50, 100) if d / (m * e) <= n - .5)
+    a, b = s * math.floor(lo / s), s * math.ceil(hi / s); return (a, b, s) if b > a else (a - s, b + s, s)      # a single value: room on both sides
 def spread(labels, dx, dy):
     """the labels (text, x, y) that fit without touching: the ends first, then the rest"""
     order = [labels[0], labels[-1], *labels[1:-1]] if len(labels) > 2 else labels; kept = []
@@ -1285,12 +1286,12 @@ def spread(labels, dx, dy):
         if all(abs(l[1] - o[1]) > dx or abs(l[2] - o[2]) > dy for o in kept): kept.append(l)
     return kept
 def trade_chart(w, h, pts, unit):
-    """contrast against brightness, a dot per aperture"""
+    """contrast against brightness"""
     if not pts: return ''
     L, R, T, Bm = 78, 40, 28, 44; y0, y1, sy = span([p[2] for p in pts], 5); x0, x1, sx = span([p[1] for p in pts], 9)
     X = lambda v: L + (v - x0) / (x1 - x0) * (w - L - R); Y = lambda v: T + (y1 - v) / (y1 - y0) * (h - T - Bm); o = []
     for k in range(round((y1 - y0) / sy) + 1): v = y0 + k * sy; o.append(f'<path d="M{L} {Y(v):.1f}H{w - R}" stroke="{GR if k else "#3a424e"}"/>' + _t(L - 10, Y(v) + 6, '{:,.0f}'.format(v), 15, DIM, 'end'))
-    for k in range(round((x1 - x0) / sx) + 1): v = x0 + k * sx; o.append(_t(X(v), h - 14, '%g %s' % (v, unit) if unit == 'nits' else '%g%%' % v, 15))
+    for k in range(round((x1 - x0) / sx) + 1): v = x0 + k * sx; o.append(_t(X(v), h - 14, '{:,g} nits'.format(v) if unit == 'nits' else '%g%%' % v, 15))
     o.append('<path d="M' + 'L'.join('%.1f %.1f' % (X(b), Y(c)) for _, b, c in pts) + f'" fill="none" stroke="{BLUE}" stroke-width="3" stroke-linejoin="round"/>')
     for a, b, c in pts: o.append(f'<circle cx="{X(b):.1f}" cy="{Y(c):.1f}" r="5" fill="{BLUE}" stroke="{BG}" stroke-width="2"/>')
     for a, x, y in spread([(a, X(b) + 12, Y(c) - 12) for a, b, c in pts], 28, 16): o.append(_t(x, y, a, 14, INK, w=600))
@@ -1320,13 +1321,13 @@ def cmd_report(a):
         for r in rows: fo.write(','.join('' if v is None else str(v) for v in r.values()) + '\n')
     xs = [str(ap) for ap in aps]
     cs = [r['contrast'] for r in rows]
-    top, st = nice(max([v for v in cs if v] or [1]) * 1.12)
-    con = chart(720, 300, xs, [(cs, BLUE)], 0, top, st, labels=[(i, v, INK) for i, v in enumerate(cs) if i % 3 == 0])
+    clo, chi, cst = span([v for v in cs if v] or [0, 1], 5)          # the scales fit what was measured, dim or bright
+    con = chart(720, 300, xs, [(cs, BLUE)], clo, chi, cst, labels=[(i, v, INK) for i, v in enumerate(cs) if i % 3 == 0])
     lp = [r['light_pct_of_ap0'] for r in rows]
     light = chart(720, 300, xs, [(lp, BLUE)], 0, 100, 20, '{:.0f}%', labels=[(i, v, INK) for i, v in enumerate(lp) if i % 3 == 0 and i])
     nt = [r['nits_on_screen'] for r in rows]; has_nits = all(nt)
     lname = 'Brightness on screen, nits (estimated)' if has_nits else 'Light, % of aperture 0'
-    if has_nits: ntop, ns = nice(max(nt) * 1.12); light = chart(720, 300, xs, [(nt, BLUE)], 0, ntop, ns, '{:,.0f}', labels=[(i, v, INK) for i, v in enumerate(nt) if i % 3 == 0])
+    if has_nits: nlo, nhi, ns = span(nt, 5); light = chart(720, 300, xs, [(nt, BLUE)], nlo, nhi, ns, '{:,.0f}', labels=[(i, v, INK) for i, v in enumerate(nt) if i % 3 == 0])
     trade = trade_chart(1480, 400, [(r['aperture'], n, r['contrast']) for r, n in zip(rows, nt if has_nits else lp) if n and r['contrast']], 'nits' if has_nits else '%')
     gr = [[r['gain_' + c] for r in rows] for c in ('red', 'green', 'blue')]
     lo = min([v for s in gr for v in s if v is not None] or [-10]); lo, gs = -nice(max(10, -lo) * 1.1)[0], nice(max(10, -lo) * 1.1)[1]
@@ -1342,11 +1343,11 @@ def cmd_report(a):
     temp = TEMP_NAMES.get(W['temp'], ''); prof = F[str(aps[0])].get('color_profile')
     html = f'''<meta charset="utf-8"><style>{css}</style><h1>JVC {S.get('model', '')} at every lens aperture</h1>
 <p>LD Power 100, Color Profile {PROFILES.get(prof, prof)}{filt}. White calibrated to {target_name(W['target'])} at each aperture with the gains of {temp}, based on High Bright. Contrast is a 10% white window against full black, measured in the beam.{' Nits are estimates for this screen and image size.' if has_nits else ''}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
-<h2>Contrast against brightness, one dot per aperture</h2>{trade}
-<div class="r"><div style="width:700px"><h2>Every aperture</h2>{table}{'<p class="f">\u2248: black was at the limit of what the meter can read, so the contrast is approximate.</p>' if any(r['contrast_approximate'] for r in rows) else ''}</div>
+<h2>Contrast vs. brightness</h2>{trade}
+<div class="r"><div style="width:700px"><h2>Results by aperture</h2>{table}{'<p class="f">\u2248: black was at the limit of what the meter can read, so the contrast is approximate.</p>' if any(r['contrast_approximate'] for r in rows) else ''}</div>
 <div><h2>Contrast</h2>{con}<h2>{lname}</h2>{light}</div></div>
-<div class="r"><div><h2>Gains that give {target_name(W['target'])}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div>
-<div><h2>White error after calibration, dE ITP</h2><div class="leg"><span style="color:{SUB}">Lower is better. The aim is under {DE_OK}</span></div>{err}</div></div>
+<div class="r"><div><h2>Gains for {target_name(W['target'])}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div>
+<div><h2>White dE after calibration</h2><div class="leg"><span style="color:{SUB}">dE ITP, target under {DE_OK}</span></div>{err}</div></div>
 <p class="f" style="margin-top:28px">{S.get('meter', 'meter')}, {'no correction file' if S['ccss'] == 'none' else 'correction file ' + S['ccss']}. Measured {max(f['t'] for f in F.values())[:10]} with JVC NZ Aperture Sweeper.</p>'''
     hp = os.path.join(d, 'report.html'); open(hp, 'w', encoding='utf8').write(html)
     png = os.path.join(d, 'report.png')

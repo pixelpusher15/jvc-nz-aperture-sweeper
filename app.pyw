@@ -717,7 +717,7 @@ class App(tk.Tk):
 
         ch = RoundCard(right); ch.pack(fill='x', pady=(14, 0))
         self.v_chart = tk.StringVar(value='Contrast by aperture')
-        Segmented(ch.inner, ['Contrast by aperture', 'Contrast against brightness'], self.v_chart, command=lambda n: self.draw_chart()).pack(anchor='w')
+        Segmented(ch.inner, ['Contrast by aperture', 'Contrast vs. brightness'], self.v_chart, command=lambda n: self.draw_chart()).pack(anchor='w')
         self.chart = tk.Canvas(ch.inner, height=200, bg=CARD, highlightthickness=0); self.chart.pack(fill='x', pady=(6, 0))
         self.chart_job = None; self.chart.bind('<Configure>', self.chart_soon)
 
@@ -1296,16 +1296,11 @@ class App(tk.Tk):
         if not pts:
             c.create_line(L, h - B, w - R, h - B, fill=LINE)
             c.create_text((L + w - R) / 2, (h - B) / 2, text='Contrast shows here as each aperture is done', fill=DIM, font=(F, 10)); return
-        hi = max(v for _, v in pts) * 1.15; e = 10 ** math.floor(math.log10(hi)); step = next(m * e for m in (1, 2, 2.5, 5, 10) if hi / (m * e) <= 4)
-        top = step * math.ceil(hi / step); Y = lambda v: T + (top - v) / top * (h - T - B)
-        v = 0
-        while v <= top + 1e-9:
-            c.create_line(L, Y(v), w - R, Y(v), fill=LINE if v else '#3a424e')
-            c.create_text(L - 10, Y(v), text='{:,.0f}'.format(v), fill=DIM, anchor='e', font=(F, 9)); v += step
+        lo, top, step = sweeper.span([v for _, v in pts], 4); Y = lambda v: T + (top - v) / (top - lo) * (h - T - B)
+        for k in range(round((top - lo) / step) + 1):
+            v = lo + k * step; c.create_line(L, Y(v), w - R, Y(v), fill=LINE if k else '#3a424e'); c.create_text(L - 10, Y(v), text='{:,.0f}'.format(v), fill=DIM, anchor='e', font=(F, 9))
         xy = [(X(i), Y(v)) for i, v in pts]
-        if len(xy) > 1:
-            c.create_polygon(*[q for p in xy for q in p], xy[-1][0], Y(0), xy[0][0], Y(0), fill='#17304f', outline='')
-            c.create_line(*[q for p in xy for q in p], fill=ACCENT, width=3, capstyle='round', joinstyle='round')
+        if len(xy) > 1: c.create_line(*[q for p in xy for q in p], fill=ACCENT, width=3, capstyle='round', joinstyle='round')
         for x, y in xy: c.create_image(x, y, image=small_dot(), anchor='center')
         x, y = xy[-1]; c.create_text(x, y - 14, text='{:,}'.format(pts[-1][1]), fill=INK, font=(F, 9, 'bold'), anchor='s' if x < w - 60 else 'se')
 
@@ -1320,7 +1315,7 @@ class App(tk.Tk):
         x0, x1, sx = sweeper.span([p[1] for p in pts], 8); y0_, y1, sy = sweeper.span([p[2] for p in pts], 4)
         X = lambda v: L + (v - x0) / (x1 - x0) * (w - L - R); Y = lambda v: T + (y1 - v) / (y1 - y0_) * (h - T - B)
         for k in range(round((y1 - y0_) / sy) + 1): v = y0_ + k * sy; c.create_line(L, Y(v), w - R, Y(v), fill=LINE if k else '#3a424e'); c.create_text(L - 10, Y(v), text='{:,.0f}'.format(v), fill=DIM, anchor='e', font=(F, 9))
-        for k in range(round((x1 - x0) / sx) + 1): c.create_text(X(x0 + k * sx), h - 10, text=('%g nits' if nits else '%g%%') % (x0 + k * sx), fill=DIM, font=(F, 9))
+        for k in range(round((x1 - x0) / sx) + 1): c.create_text(X(x0 + k * sx), h - 10, text='{:,g} nits'.format(x0 + k * sx) if nits else '%g%%' % (x0 + k * sx), fill=DIM, font=(F, 9))
         if len(pts) > 1: c.create_line(*[q for _, b, v in pts for q in (X(b), Y(v))], fill=ACCENT, width=3, capstyle='round', joinstyle='round')
         for ap, b, v in pts: c.create_image(X(b), Y(v), image=small_dot(), anchor='center')
         for ap, x, y in sweeper.spread([(ap, X(b) + 10, Y(v) - 12) for ap, b, v in pts], 24, 14): c.create_text(x, y, text=str(ap), fill=INK, font=(F, 9, 'bold'))
