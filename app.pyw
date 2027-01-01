@@ -7,10 +7,32 @@ import ctypes, datetime as dt, importlib, importlib.util, json, math, os, queue,
 import tkinter as tk
 from tkinter import ttk, filedialog, font as tkfont
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+VERSION = '1.0.0'
+RES = os.path.dirname(os.path.abspath(__file__))         # the app's own files
+EXE = bool(getattr(sys, 'frozen', False))                # running as the single .exe: its own files are temporary, so settings and results live elsewhere
+HERE = os.environ.get('SWEEP_HOME') or (os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'JVC NZ Aperture Sweeper') if EXE else RES)
+if EXE:
+    os.makedirs(HERE, exist_ok=True); os.environ['SWEEP_HOME'] = HERE
+
+def as_tool():
+    """the .exe started by its own window to do one step: be sweeper.py, and talk through the pipes the window gave it"""
+    import msvcrt
+    k = ctypes.WinDLL('kernel32'); k.GetStdHandle.restype = ctypes.c_void_p
+    for name, num, mode in (('stdin', -10, 'r'), ('stdout', -11, 'w'), ('stderr', -12, 'w')):
+        h = k.GetStdHandle(num) if getattr(sys, name) is None else None
+        if h and h != ctypes.c_void_p(-1).value:
+            try: setattr(sys, name, open(msvcrt.open_osfhandle(h, os.O_RDONLY if mode == 'r' else 0), mode, encoding='utf-8', errors='replace', buffering=1))
+            except OSError: pass
+    for name in ('stdout', 'stderr'):
+        if getattr(sys, name) is None: setattr(sys, name, open(os.devnull, 'w'))
+    import sweeper
+    k.SetDllDirectoryW(None)                             # spotread and Edge must not pick up this app's libraries
+    sys.argv = ['sweeper', *sys.argv[2:]]; sweeper.main()
+if EXE and sys.argv[1:2] == ['--tool']: as_tool(); sys.exit()
 
 
 def missing_packages():
+    if EXE: return []
     return [p for m, p in (('numpy', 'numpy'), ('keyring', 'keyring'), ('PIL', 'pillow')) if importlib.util.find_spec(m) is None]
 
 def get_packages(names):
@@ -23,7 +45,7 @@ def get_packages(names):
                   relief='flat', bd=0, padx=18, pady=8, font=('Segoe UI', 10, 'bold'), cursor='hand2'); b.pack(anchor='w', pady=(20, 0))
     res = {}
     def work():
-        r = subprocess.run([sys.executable.replace('pythonw.exe', 'python.exe'), '-m', 'pip', 'install', '--disable-pip-version-check', '-r', os.path.join(HERE, 'requirements.txt')],
+        r = subprocess.run([sys.executable.replace('pythonw.exe', 'python.exe'), '-m', 'pip', 'install', '--disable-pip-version-check', '-r', os.path.join(RES, 'requirements.txt')],
                            capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         res['r'] = r
     def poll():
@@ -63,7 +85,7 @@ def settings_trouble(text):
     w.update_idletasks(); w.geometry('+%d+%d' % ((w.winfo_screenwidth() - w.winfo_reqwidth()) // 2, w.winfo_screenheight() // 3)); w.mainloop()
     return res.get('v')
 
-sys.path.insert(0, HERE)
+sys.path.insert(0, RES)
 while True:
     try: import sweeper; break  # noqa: E402
     except ValueError as e:
@@ -74,6 +96,8 @@ while True:
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 PY = sys.executable.replace('pythonw.exe', 'python.exe')
+TOOL = [sys.executable, '--tool'] if EXE else [PY, os.path.join(RES, 'sweeper.py')]
+if EXE: os.environ['PYINSTALLER_RESET_ENVIRONMENT'] = '1'      # a step unpacks its own copy, so it can still put things back if the window goes away
 APS = sweeper.APERTURES
 MODES = {'Custom1': 'custom1', 'Custom2': 'custom2'}    # the one mode whose gains are changed, from High Bright
 WHITES = sweeper.WHITES
@@ -461,10 +485,11 @@ class Setup:
         t = self.rows['ccss']['top']
         self.l_ccss = lab(t, '', wraplength=320, justify='left'); self.l_ccss.pack(side='left', pady=7)
         RoundButton(t, 'Choose…', self.choose_ccss).pack(side='right')
-        lab(f, 'Not fully tested. Use at your own risk, with no warranty. Not made or supported by JVC.', 'Card.Dim.TLabel').pack(anchor='w', pady=(20, 0))
+        lab(f, 'Version %s. Not fully tested. Use at your own risk, with no warranty. Not made or supported by JVC.' % VERSION, 'Card.Dim.TLabel').pack(anchor='w', pady=(20, 0))
         bb = tk.Frame(f, bg=CARD); bb.pack(fill='x', pady=(12, 0))
         self.b_save = RoundButton(bb, 'Save', self.save, kind='primary'); self.b_save.pack(side='right')
         RoundButton(bb, 'Later' if first else 'Cancel', d.destroy).pack(side='right', padx=8)
+        if not first: RoundButton(bb, 'Results folder', app.open_folder).pack(side='left')
         d.bind('<Escape>', lambda *_: d.destroy())
         self.v_proj.trace_add('write', lambda *_: self.soon('projector')); self.v_pgen.trace_add('write', lambda *_: self.soon('pgen'))
         for key, _ in self.ROWS: self.mark(key, 'pending', '')
@@ -641,7 +666,7 @@ class App(tk.Tk):
         self.proc = None; self.q = queue.Queue(); self.busy = False; self.after_run = None; self.stopped = False; self.running = None
         self.quiet = False; self.pending = None; self.proj = None; self.shown = None; self.angle = 0; self.ap_times = []
         styles(self)
-        try: self.iconbitmap(default=os.path.join(HERE, 'icon.ico'))
+        try: self.iconbitmap(default=os.path.join(RES, 'icon.ico'))
         except tk.TclError: pass
         self.build(); self.update_idletasks(); calm_resize(self); dark_title(self); self.after(60, lambda: dark_title(self))
         self.load_settings(); self.refresh()
@@ -930,7 +955,7 @@ class App(tk.Tk):
         if args[0] in ('baseline', 'sweep', 'dynamic-off'): self.mine = True        # what it leaves changed between the steps is meant to be
         self.say('\n› ' + ' '.join(args), 'cmd')
         env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
-        self.proc = subprocess.Popen([PY, os.path.join(HERE, 'sweeper.py'), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        self.proc = subprocess.Popen([*TOOL, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      stdin=subprocess.PIPE if '--aim' in args else subprocess.DEVNULL, cwd=HERE, env=env, creationflags=NO_WINDOW, text=True, encoding='utf-8', errors='replace')
         self.out = []
         def reader(p):
@@ -1060,7 +1085,7 @@ class App(tk.Tk):
         f = self.not_back()
         if f and 'broken' not in f and self.mine:              # what this session changed; an older note waits for the owner's answer
             self.pill.configure(text='Restoring settings…', colors=(ACCENT_D, ACCENT_D, '#9cc5f5')); self.update_idletasks(); out = ''
-            try: r = subprocess.run([PY, os.path.join(HERE, 'sweeper.py'), 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=240, env=dict(os.environ, PYTHONIOENCODING='utf-8'), stdin=subprocess.DEVNULL, capture_output=True); out = r.stdout + r.stderr
+            try: r = subprocess.run([*TOOL, 'restore'], cwd=HERE, creationflags=NO_WINDOW, timeout=240, env=dict(os.environ, PYTHONIOENCODING='utf-8'), stdin=subprocess.DEVNULL, capture_output=True); out = r.stdout + r.stderr
             except subprocess.TimeoutExpired: pass
             if self.not_back():
                 why = error_line(out.decode('utf-8', 'replace').splitlines())[1] if out else ''
@@ -1224,6 +1249,8 @@ class App(tk.Tk):
 
     def do_restore(self):
         self.mine = False; self.run(['restore'], lambda: self.check(quiet=True))
+
+    def open_folder(self): os.makedirs(sweeper.SESS_DIR, exist_ok=True); os.startfile(sweeper.SESS_DIR)
 
     def open_report(self):
         S = self.session()

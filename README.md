@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="96" align="right" alt="">
+
 # JVC NZ Aperture Sweeper
 
 A Windows app that measures a JVC laser projector at every lens aperture, 0 to -15. At each one it
@@ -33,7 +35,7 @@ switches with it if both are on your computer, and its own session. The report s
 
 ## What you need
 
-- Windows and [Python 3](https://www.python.org/downloads/) (tick *Add python.exe to PATH* when installing)
+- Windows 10 or 11
 - A PGenerator (a Raspberry Pi pattern generator) whose picture reaches the projector, straight or through a
   receiver. Tested with PGenerator 1.5. [PGenerator+](https://github.com/BigShoots/PGenerator-Plus) is a free,
   maintained version of it; it should answer the same commands, but that is not tested
@@ -43,9 +45,10 @@ switches with it if both are on your computer, and its own session. The report s
 
 ## Starting
 
-Download this page's files (*Code*, then *Download ZIP*), unzip them, and double-click **Start Aperture
-Sweeper**. The app gets the Python packages it needs with one click, then opens its setup window and looks
-for the projector and the PGenerator on the networks this computer is on:
+Download **JVC-NZ-Aperture-Sweeper.exe** from the [latest release](https://github.com/pixelpusher15/jvc-nz-aperture-sweeper/releases/latest)
+and double-click it. There is nothing to install. Windows will probably say it protected your PC, because the
+app isn't signed: choose *More info*, then *Run anyway*. The app opens its setup window and looks for the
+projector and the PGenerator on the networks this computer is on:
 
 | Line | What the app does |
 |---|---|
@@ -55,7 +58,8 @@ for the projector and the PGenerator on the networks this computer is on:
 | Meter | Found by itself when plugged in. With several, you choose |
 | Correction file | Found by itself if there is one for your model; *Choose* lists them all |
 
-Each line turns green when it is ready. *Settings* opens the same window later.
+Each line turns green when it is ready. *Settings* opens the same window later, and has a button for the
+folder with your results (`%LOCALAPPDATA%\JVC NZ Aperture Sweeper`).
 
 **Measuring.** Let the projector run for 15 to 20 minutes, best at LD Power 100, then three steps:
 
@@ -88,9 +92,12 @@ contrast chart, and a table of every aperture's gains, white error, contrast and
 - **Leave the remote alone during a run.** If the picture mode or Color Temp is changed on the projector, the
   app stops rather than write to the wrong one.
 
-The app runs `sweeper.py` for each step, so everything below also works from a command line.
+## Running it from the source
 
-## Setting up by hand
+With Python 3, download the files here (*Code*, then *Download ZIP*) and double-click **Start Aperture
+Sweeper**; it offers to get the packages it needs. Settings and results then stay in that folder. The app runs
+`sweeper.py` for each step, so everything below also works from a command line. `build-tools/build.py` makes
+the .exe.
 
 1. Install Python 3, then numpy, keyring and pillow (`pip install -r requirements.txt`).
 2. Fill in the settings in the app, or copy `config.example.json` to `config.json` and fill it in. git

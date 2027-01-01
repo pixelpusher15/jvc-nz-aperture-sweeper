@@ -31,7 +31,7 @@ Set SWEEP_SIM=1 to run everything against a simulated projector and meter.
 import argparse, datetime as dt, getpass, glob, hashlib, html as html_, json, math, os, queue, re, shutil, socket, subprocess, sys, threading, time
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.environ.get('SWEEP_HOME') or os.path.dirname(os.path.abspath(__file__))      # settings and sessions; the .exe keeps them in the user's own folder
 SIM = os.environ.get('SWEEP_SIM') == '1'
 
 # ---------------------------------------------------------------- settings: config.json, then SWEEP_* environment variables
