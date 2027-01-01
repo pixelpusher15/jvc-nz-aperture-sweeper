@@ -3,7 +3,7 @@
 The window runs sweeper.py for each step and shows its progress. Settings go to config.json; the
 projector's password goes to the system password store (Windows Credential Manager), never to a file.
 """
-import ctypes, datetime as dt, importlib, importlib.util, json, math, os, queue, site, subprocess, sys, threading, time, webbrowser
+import ctypes, datetime as dt, importlib, importlib.util, json, math, os, queue, re, site, subprocess, sys, threading, time, webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, font as tkfont
 
@@ -466,7 +466,9 @@ class Setup:
         d.bind('<Escape>', lambda *_: d.destroy())
         self.v_proj.trace_add('write', lambda *_: self.soon('projector')); self.v_pgen.trace_add('write', lambda *_: self.soon('pgen'))
         for key, _ in self.ROWS: self.mark(key, 'pending', '')
-        for key in ('projector', 'pgen', 'argyll'): self.look(key)
+        for key in ('projector', 'pgen', 'argyll'):
+            if first and not sweeper.SIM and key != 'argyll' and not (self.v_proj if key == 'projector' else self.v_pgen).get().strip(): self.find(key)      # a first start: look right away
+            else: self.look(key)
         self.show_ccss(); self.spin(); d.after(3000, self.watch)
         app.place_over(d); dark_title(d); d.grab_set()
 
@@ -517,7 +519,7 @@ class Setup:
             h = self.v_pgen.get().strip()
             if not h: self.mark(key, 'todo', 'The PGenerator that puts up the test patterns. Press Find it, or type its address.'); return
             self.mark(key, 'active', 'Looking for it…')
-            self.back(key, lambda: sweeper.probe_pgen(h), lambda ok: self.mark(key, 'done' if ok is True else 'fail', 'Answering. Put the receiver on its input when you measure.' if ok is True else
+            self.back(key, lambda: sweeper.probe_pgen(h), lambda ok: self.mark(key, 'done' if ok is True else 'fail', 'Answering. Its picture has to be showing on the projector when you measure.' if ok is True else
                                                                                'Not answering. Is it switched on? If it is, restart it.'))
         else:
             if not quiet: self.mark('argyll', 'active', 'Looking for it…')
@@ -550,7 +552,7 @@ class Setup:
         t = self.rows['meter']['top']; names = [m['name'] for m in self.meters]
         for w in t.winfo_children()[1:]: w.destroy()
         if not argyll: self.l_meter.configure(text='—'); self.mark('meter', 'pending', 'Needs ArgyllCMS first.'); return
-        if not names: self.l_meter.configure(text='None connected'); self.mark('meter', 'todo', 'Plug it in to USB, and close AutoCal, HCFR and DisplayCAL. It is then found by itself.'); return
+        if not names: self.l_meter.configure(text='None connected'); self.mark('meter', 'todo', 'Plug it in to USB, and close any other calibration software. It is then found by itself.'); return
         if len(names) == 1:
             self.v_meter.set(''); self.l_meter.configure(text=names[0]); self.mark('meter', 'done', 'Connected'); return
         if self.v_meter.get() not in names: self.v_meter.set(names[0])
@@ -579,18 +581,20 @@ class Setup:
         """the only file here for this very model: use it, unless one was chosen"""
         if self.ccss: return
         m = [c for c in sweeper.list_ccss(getattr(self, 'found_spotread', ''), self.model) if c['match']]
+        m = [c for c in m if not c['filter_in']] or m           # the app measures with the filter out of the light
         if len(m) == 1: self.ccss = m[0]['path']; self.show_ccss('Chosen for your %s, the only one here for it.' % self.model)
         elif m: self.show_ccss()
     def show_ccss(self, note=''):
         c = self.ccss; p = os.path.expandvars(c)
         if c.lower() == 'none': self.l_ccss.configure(text='None'); self.mark('ccss', 'done', 'Colors will be off: a laser projector\'s light differs from what the meter expects. Contrast is fine.')
+        elif c and os.path.exists(p) and re.search(r'filter[\s_-]*(on|in)(?![a-z])', os.path.basename(p), re.I): self.l_ccss.configure(text=os.path.splitext(os.path.basename(p))[0]); self.mark('ccss', 'fail', 'This one is for the color filter in the light, and the app measures with it out. Choose the Filter Off one.')
         elif c and os.path.exists(p): self.l_ccss.configure(text=os.path.splitext(os.path.basename(p))[0]); self.mark('ccss', 'done', note or 'Teaches the meter your projector\'s light.')
         elif c: self.l_ccss.configure(text='Not found'); self.mark('ccss', 'fail', 'The file is gone: %s' % p)
         else: self.l_ccss.configure(text='Not chosen'); self.mark('ccss', 'todo', 'Teaches the meter your projector\'s light. Choose lists the ones on this computer, yours first.')
     def choose_ccss(self):
         L = sweeper.list_ccss(getattr(self, 'found_spotread', ''), self.model); cur = os.path.normpath(os.path.expandvars(self.ccss)) if self.ccss else ''
         rows = [(c['name'], ('For your projector. ' if c['match'] else '') + c['about']) for c in L]
-        r = self.pick('Correction file', 'It has to match your projector and how it is set: the laser level, and the filter on models that have one.' if L else
+        r = self.pick('Correction file', 'It has to match your projector at full laser. On models with a color filter, such as the NZ700, choose the one for the filter off: the app measures with it out of the light.' if L else
                       'None on this computer yet. Browse to one, or go without.', rows, ('File', 'Made for'), next((i for i, c in enumerate(L) if c['path'] == cur), 0 if L and L[0]['match'] else None),
                       (('Browse…', 'browse'), ('No correction', 'none')))
         if r == 'browse':
@@ -664,7 +668,10 @@ class App(tk.Tk):
         left = tk.Frame(body, bg=BG, width=450); left.pack(side='left', fill='y'); left.pack_propagate(False)
         right = tk.Frame(body, bg=BG); right.pack(side='left', fill='both', expand=True, padx=(16, 0))
 
-        sc = RoundCard(left, pad=18); sc.pack(fill='both', expand=True); st = sc.inner
+        self.lc = tk.Canvas(left, bg=BG, highlightthickness=0, bd=0, yscrollincrement=20); self.lbar = ttk.Scrollbar(left, command=self.lc.yview); self.lc.configure(yscrollcommand=self.lbar.set)
+        self.lc.pack(side='left', fill='both', expand=True); self.left_need = None
+        sc = self.left_card = RoundCard(self.lc, pad=18); self.left_win = self.lc.create_window(0, 0, window=sc, anchor='nw'); st = sc.inner
+        self.bind_all('<MouseWheel>', self.wheel)
         lab(st, 'BEFORE YOU START', 'Card.Section.TLabel').pack(anchor='w')
         lab(st, 'Let the projector run for 15 to 20 minutes, best at LD Power 100. The app sets it to 100 if it is not.', 'Card.Hint.TLabel', wraplength=400, justify='left').pack(anchor='w', pady=(5, 0))
         w3 = tk.Frame(st, bg=CARD); w3.pack(fill='x', pady=(10, 0))
@@ -681,11 +688,11 @@ class App(tk.Tk):
         self.b_beam = RoundButton(r, 'Measure', self.do_beam); self.b_beam.pack(side='left')
         r = step(3, 'Sweep every aperture', 'White calibrated and contrast measured at each one, about a minute apiece. The report is made at the end.')
         w1 = tk.Frame(r, bg=CARD); w1.pack(fill='x')
-        lab(w1, 'Target white', 'Card.Hint.TLabel', width=14).pack(side='left')
+        lab(w1, 'Target white', 'Card.Hint.TLabel', width=12).pack(side='left')
         self.v_wname = tk.StringVar(value='D65')
         Segmented(w1, list(WHITES), self.v_wname, command=self.pick_white).pack(side='left')
         w2 = tk.Frame(r, bg=CARD); w2.pack(fill='x', pady=(6, 0))
-        lab(w2, '', 'Card.Hint.TLabel', width=14).pack(side='left')
+        lab(w2, '', 'Card.Hint.TLabel', width=12).pack(side='left')
         self.v_x, self.v_y = tk.StringVar(value='0.3127'), tk.StringVar(value='0.3290')
         lab(w2, 'x', 'Card.Hint.TLabel').pack(side='left'); RoundEntry(w2, self.v_x, width=80).pack(side='left', padx=(6, 12))
         lab(w2, 'y', 'Card.Hint.TLabel').pack(side='left'); RoundEntry(w2, self.v_y, width=80).pack(side='left', padx=(6, 0))
@@ -735,7 +742,24 @@ class App(tk.Tk):
 
     def fit_page(self):
         self.fit_job = None; self.page_size = w, h = self.winfo_width(), self.winfo_height()
-        self.page.place(x=0, y=0, width=w, height=h)
+        tall = 200 if h >= 800 else 130                         # leave the table some room on a short screen
+        if int(self.chart['height']) != tall: self.chart.configure(height=tall); self.after_idle(self.draw_chart)
+        self.page.place(x=0, y=0, width=w, height=h); self.update_idletasks(); self.fit_left()
+
+    def fit_left(self, see=None):
+        """the steps fill their column, or scroll where the screen is too short for them"""
+        have, need = self.lc.winfo_height(), self.left_card.winfo_reqheight()
+        if have < 50: return
+        if (have, need) != self.left_need:
+            self.left_need = (have, need); over = need > have
+            if over: self.lbar.pack(side='right', fill='y')
+            else: self.lbar.pack_forget(); self.lc.yview_moveto(0)
+            self.lc.itemconfigure(self.left_win, width=450 - (16 if over else 0), height=max(have, need)); self.lc.configure(scrollregion=(0, 0, 450, max(have, need)))
+        if see and need > have:
+            self.update_idletasks(); self.lc.yview_moveto(max(0, see.c.winfo_rooty() - self.left_card.winfo_rooty() - 20) / need)
+
+    def wheel(self, e):
+        if self.left_need and self.left_need[1] > self.left_need[0] and str(e.widget).startswith(str(self.lc)): self.lc.yview_scroll(-1 if e.delta > 0 else 1, 'units')
 
     def show_tab(self, name):
         self.v_tab.set(name)
@@ -860,7 +884,7 @@ class App(tk.Tk):
         self.quiet = quiet; self.busy = True; self.stopped = False
         if step and self.shown != step:                         # this step's own list of what it does
             for n, s in self.steps.items(): s.show_subs(n == step)
-            self.shown = step
+            self.shown = step; self.update_idletasks(); self.fit_left(self.steps[step])
         if step and self.running != step:                       # a fresh start of this step (not its next command)
             self.steps[step].reset(); self.ap_times = []
         self.args = args; self.running = step; self.refresh()
@@ -921,7 +945,7 @@ class App(tk.Tk):
 
     def spin(self):
         """turn the spinner of whatever is happening"""
-        self.angle = (self.angle + 30) % 360
+        self.angle = (self.angle + 30) % 360; self.fit_left()
         st = self.steps.get(self.running)
         if st:
             k = st.active_key()
@@ -1075,7 +1099,7 @@ class App(tk.Tk):
         A['peak'] = lab(row, '', 'Card.Hint.TLabel', justify='right'); A['peak'].pack(side='right', anchor='s', pady=(0, 18))
         A['bar'] = tk.Canvas(f, width=540, height=46 if beam else 1, bg=CARD, highlightthickness=0); A['bar'].pack(anchor='w', pady=(2, 8))
         A['say'] = lab(f, 'Reading…', font=(F, 12, 'bold'), wraplength=540, justify='left'); A['say'].pack(anchor='w')
-        A['more'] = lab(f, 'Leave it exactly there until the sweep is finished.' if beam else 'If the white window isn\'t showing, put the receiver on the PGenerator\'s input.', 'Card.Hint.TLabel', wraplength=540, justify='left'); A['more'].pack(anchor='w', pady=(4, 16))
+        A['more'] = lab(f, 'Leave it exactly there until the sweep is finished.' if beam else 'If the white window isn\'t showing, switch the projector to the PGenerator\'s picture.', 'Card.Hint.TLabel', wraplength=540, justify='left'); A['more'].pack(anchor='w', pady=(4, 16))
         bb = tk.Frame(f, bg=CARD); bb.pack(anchor='e')
         A['go'] = RoundButton(bb, 'Measure here', lambda: self.aim_send('go'), kind='primary'); A['go'].pack(side='right', padx=(8, 0)); A['go'].configure(state='disabled')
         RoundButton(bb, 'Cancel', lambda: self.aim_send('cancel')).pack(side='right')
@@ -1263,15 +1287,13 @@ class App(tk.Tk):
         if not pts:
             c.create_line(L, h - B, w - R, h - B, fill=LINE)
             c.create_text((L + w - R) / 2, (h - B) / 2, text='Brightness on screen and contrast show here as each aperture is done', fill=DIM, font=(F, 10)); return
-        def scale(hi, n):
-            e = 10 ** math.floor(math.log10(hi)); s = next(m * e for m in (1, 2, 2.5, 5, 10) if hi / (m * e) <= n); return s * math.ceil(hi / s), s
-        ty, sy = scale(max(p[2] for p in pts) * 1.15, 4); tx = max(p[1] for p in pts) * 1.04
-        e = 10 ** math.floor(math.log10(tx)) / 10; sx = next(m * e for m in (1, 2, 5, 10, 20, 50) if tx / (m * e) <= 8)
-        X = lambda v: L + v / tx * (w - L - R); Y = lambda v: T + (ty - v) / ty * (h - T - B)
-        for k in range(round(ty / sy) + 1): c.create_line(L, Y(k * sy), w - R, Y(k * sy), fill=LINE if k else '#3a424e'); c.create_text(L - 10, Y(k * sy), text='{:,.0f}'.format(k * sy), fill=DIM, anchor='e', font=(F, 9))
-        for k in range(math.ceil(tx / sx)): c.create_text(X(k * sx), h - 10, text=('%g nits' if nits else '%g%%') % (k * sx), fill=DIM, font=(F, 9))
+        x0, x1, sx = sweeper.span([p[1] for p in pts], 8); y0_, y1, sy = sweeper.span([p[2] for p in pts], 4)
+        X = lambda v: L + (v - x0) / (x1 - x0) * (w - L - R); Y = lambda v: T + (y1 - v) / (y1 - y0_) * (h - T - B)
+        for k in range(round((y1 - y0_) / sy) + 1): v = y0_ + k * sy; c.create_line(L, Y(v), w - R, Y(v), fill=LINE if k else '#3a424e'); c.create_text(L - 10, Y(v), text='{:,.0f}'.format(v), fill=DIM, anchor='e', font=(F, 9))
+        for k in range(round((x1 - x0) / sx) + 1): c.create_text(X(x0 + k * sx), h - 10, text=('%g nits' if nits else '%g%%') % (x0 + k * sx), fill=DIM, font=(F, 9))
         if len(pts) > 1: c.create_line(*[q for _, b, v in pts for q in (X(b), Y(v))], fill=ACCENT, width=3, capstyle='round', joinstyle='round')
-        for ap, b, v in pts: c.create_image(X(b), Y(v), image=small_dot(), anchor='center'); c.create_text(X(b), Y(v) - 13, text=str(ap), fill=INK, font=(F, 9, 'bold'))
+        for ap, b, v in pts: c.create_image(X(b), Y(v), image=small_dot(), anchor='center')
+        for ap, x, y in sweeper.spread([(ap, X(b) + 10, Y(v) - 12) for ap, b, v in pts], 24, 14): c.create_text(x, y, text=str(ap), fill=INK, font=(F, 9, 'bold'))
 
     def say(self, text, tag=None):
         self.log.configure(state='normal'); self.log.insert('end', text + '\n', tag or ()); self.log.see('end'); self.log.configure(state='disabled')

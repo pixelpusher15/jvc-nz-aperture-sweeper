@@ -13,7 +13,7 @@ Plain-language guide: README.md next to this file.
 
 The model's CCSS is used for every reading; the diffuser correction goes on top of it. Patterns are 10%
 windows from the PGenerator. The projector is driven over its own network control (TCP 20554), so no
-Home Assistant is needed; only one controller may be connected at a time.
+home automation is needed; only one controller may be connected at a time.
 
 Commands (run from anywhere):
   check    [--meter screen|beam]         projector, pattern generator, meter files; optionally one reading
@@ -81,12 +81,14 @@ PGEN_HOST = CFG['pgenerator'] or ('pgenerator.sim' if SIM else '')
 JVC_HOST = CFG['projector'] or ('projector.sim' if SIM else '')
 JVC_PORT = 20554
 EDGE = next((e for e in (os.path.join(os.environ.get(k, ''), 'Microsoft', 'Edge', 'Application', 'msedge.exe') for k in ('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA')) if os.path.exists(e)), '')
-MODELS = {'D8A2': 'DLA-NZ500'}            # model codes seen so far (the projector's MD answer); others show as their code
+# the projector's MD answer, by JVC's command specifications; others show as their code. RS and other regional names share the codes
+MODELS = {'D8A2': 'DLA-NZ500', 'D8A1': 'DLA-NZ700', 'B8A2': 'DLA-NZ800', 'B8A1': 'DLA-NZ900', 'B5A3': 'DLA-NZ7', 'B5A2': 'DLA-NZ8', 'B5A1': 'DLA-NZ9'}
+HAS_FILTER = ('D8A1', 'B8A2', 'B8A1', 'B5A2', 'B5A1')         # models with a color filter that some Color Profiles move into the light
+FILTER_IN = ('0B', '25')                  # those profiles: BT.2020 (Wide) and Off (Wide)
 def need(value, what):
     if not value and not SIM: sys.exit('Set %s in config.json (copy config.example.json to start).' % what)
     return value
 
-WINDOW = (1295, 683)                      # 10% of a 4096 x 2160 frame, as in the AutoCal work
 D65 = (0.3127, 0.3290)
 APERTURES = list(range(0, CFG['aperture_min'] - 1, -1))
 GAIN_MIN, GAIN_MAX = -255, 0
@@ -96,7 +98,7 @@ HIGH_BRIGHT = '09'
 WIDE = '24'                                     # Color Profile BT.2020 (Normal): the widest that puts no filter in the light
 LASER_100 = 219                                 # the laser current LD Power 100 stands for (0 is 109)
 NATURAL = '03'                                  # the picture mode that takes it
-PROFILES = {'00': 'Off', '03': 'BT.709', '04': 'Cinema', '08': 'Video', '0B': 'BT.2020 (Wide)', '21': 'DCI', '23': 'Vivid', '24': 'BT.2020', '26': 'Auto'}
+PROFILES = {'00': 'Off', '03': 'BT.709', '04': 'Cinema', '08': 'Video', '0B': 'BT.2020 (Wide)', '25': 'Off (Wide)', '21': 'DCI', '23': 'Vivid', '24': 'BT.2020 (Normal)', '26': 'Auto'}
 LEVELS = {'0': 'Standard (16-235)', '1': 'Enhanced (0-255)', '2': 'Super White (16-255)', '3': 'Auto'}
 # what the PGenerator has to send: RGB, full range, BT.2020, SDR (the patterns are 0 to 255)
 PGEN_WANT = {'COLOR_FORMAT': '0', 'RGB_QUANT_RANGE': '2', 'COLORIMETRY': '9', 'IS_SDR': '1', 'IS_HDR': '0', 'IS_LL_DOVI': '0', 'IS_STD_DOVI': '0'}
@@ -173,14 +175,25 @@ def sim_read(pos):
     return list(v * (1 + rng.normal(0, .0008, 3)))
 
 # ---------------------------------------------------------------- pattern generator
+_frame = []
+def window():
+    """(w, h) of the 10% window and the frame it is for: its size follows what the PGenerator sends"""
+    if not _frame:
+        r = (4096, 2160) if SIM else None
+        if not r:
+            m = re.match(r'(\d{3,5})x(\d{3,5})', pgen_ask(PGEN_HOST, 'CMD:GET_RESOLUTION'))
+            if not m: raise PgenError('it does not say which resolution it sends')
+            r = (int(m.group(1)), int(m.group(2)))
+        _frame[:] = r
+    w, h = _frame; return round(w * math.sqrt(.1)), round(h * math.sqrt(.1))
+def window_text(): w = window(); return '10%% (%dx%d of %dx%d)' % (*w, *_frame)
 def show(name, tries=2):
     _sim['pattern'] = name
     if SIM: return
     r, g, b = PATTERNS[name]
     if not PGEN_HOST: raise PgenError('its address is not set')
-    cmd = 'RGB=RECTANGLE;%d,%d;100;%d,%d,%d;0,0,0;-1,-1' % (*WINDOW, r, g, b)
     for left in reversed(range(tries)):      # the same pattern twice does no harm
-        try: pgen_ask(PGEN_HOST, cmd); return
+        try: pgen_ask(PGEN_HOST, 'RGB=RECTANGLE;%d,%d;100;%d,%d,%d;0,0,0;-1,-1' % (*window(), r, g, b)); return
         except PgenError:
             if not left: raise
             time.sleep(1)
@@ -253,11 +266,11 @@ class Jvc:
                 self.close(); time.sleep(3)
     def _try(self, pw, style):
         try: self.s = socket.create_connection((need(self.host, 'the projector\'s address ("projector")'), JVC_PORT), timeout=5)
-        except ConnectionRefusedError: raise JvcError('the projector at %s is there but refuses the connection. Another controller may have it (turn off Home Assistant\'s JVC integration, close AutoCal), or network control is off in its menu.' % self.host)
+        except ConnectionRefusedError: raise JvcError('the projector at %s is there but refuses the connection. Another app or controller may be connected to it, and it takes one at a time: close any other calibration software, and pause home automation or a control system that talks to it. Or network control is off in its menu.' % self.host)
         except OSError as e: self.s = None; raise JvcError('no answer from the projector at %s:%d (%s). Is it on its network, with network control on?' % (self.host, JVC_PORT, e))
         try:
             hello = self._exact(5)
-            if hello == b'PJ_NG': raise JvcError('the projector is busy or another controller is connected. Turn off Home Assistant\'s JVC integration (and close AutoCal) for the run.')
+            if hello == b'PJ_NG': raise JvcError('the projector is busy. Another app or controller may be connected to it, and it takes one at a time: close any other calibration software, and pause home automation or a control system that talks to it.')
             if hello != b'PJ_OK': raise JvcError('unexpected greeting from the projector: %r' % hello)
             if style == 'hash': self.s.sendall(b'PJREQ_' + hashlib.sha256((pw + 'JVCKWPJ').encode()).hexdigest().upper().encode())   # 2024 models
             elif style == 'plain': self.s.sendall(b'PJREQ_' + pw.encode()[:16].ljust(16, b'\0'))                                  # 2021 models
@@ -400,7 +413,7 @@ class Jvc:
         if cmd == 'PMCC':
             if t not in _sim['corr'] or os.environ.get('SWEEP_SIM_NO_CORR') == '1': raise JvcError('the projector did not answer the read PMCC')
             return _sim['corr'][t]
-        return {'PW': '1', 'SC': os.environ.get('SWEEP_SIM_SC', '1'), 'PMPM': _sim['pm'], 'PMPR': _sim['prof'], 'PMGT': '08', 'ISIL': _sim['level'], 'IFCM': '9' if _sim['pgen']['COLORIMETRY'] == '9' else '2', 'IFXV': '0', 'PMDC': _sim['dc'], 'PMCV': _hex4(_sim['laser']), 'MD': 'ILAFPJ -- D8A2',
+        return {'PW': '1', 'SC': os.environ.get('SWEEP_SIM_SC', '1'), 'PMPM': _sim['pm'], 'PMPR': _sim['prof'], 'PMGT': '08', 'ISIL': _sim['level'], 'IFCM': '9' if _sim['pgen']['COLORIMETRY'] == '9' else '2', 'IFXV': '0', 'PMDC': _sim['dc'], 'PMCV': _hex4(_sim['laser']), 'MD': 'ILAFPJ -- ' + os.environ.get('SWEEP_SIM_MODEL', 'D8A2'),
                 'PMLA': _hex4(_sim['ap']), 'PMCL': t}[cmd]
     def _sim_set(self, cmd, value):
         t = _sim['temp']
@@ -473,8 +486,8 @@ def probe_projector(host):
         except (JvcError, OSError, IndexError) as e:
             m = str(e); wait = 'busy' in m or 'refuses' in m      # it can need a moment after the last connection
             if wait and time.time() < end: j.close(); time.sleep(2); continue
-            if 'refuses' in m: return 'busy', 'It is there, but refuses the connection. Another controller may have it: turn off Home Assistant\'s JVC integration, and close AutoCal. Or network control is off in its menu.'
-            if 'busy' in m: return 'busy', 'Another controller has it. Turn off Home Assistant\'s JVC integration, and close AutoCal.'
+            if 'refuses' in m: return 'busy', 'It is there, but refuses the connection. Another app or controller may be connected to it, and it takes one at a time: close any other calibration software, and pause home automation or a control system that talks to it. Or network control is off in its menu.'
+            if 'busy' in m: return 'busy', 'It is busy. Another app or controller may be connected to it, and it takes one at a time: close any other calibration software, and pause home automation or a control system that talks to it.'
             return 'none', 'Not answering. Is it plugged in, with network control on in its menu?'
         finally: j.close()
 
@@ -533,8 +546,8 @@ def list_ccss(spotread='', model=''):
             about = g('DISPLAY') or g('DESCRIPTOR') or g('TECHNOLOGY'); name = os.path.splitext(os.path.basename(f))[0]
             text = name + ' ' + about
             out.setdefault((name, os.path.getsize(f)), dict(path=os.path.normpath(f), name=name, about=about, technology=g('TECHNOLOGY'),
-                match=bool(num and re.search(num.group(1) + r'(?!\d)', text)), projector=bool(re.search(r'JVC|DLA|projector', text + g('TECHNOLOGY'), re.I))))
-    return sorted(out.values(), key=lambda c: (not c['match'], not c['projector'], c['name'].lower()))
+                match=bool(num and re.search(num.group(1) + r'(?!\d)', text)), filter_in=bool(re.search(r'filter[\s_-]*(on|in)(?![a-z])', name, re.I)), projector=bool(re.search(r'JVC|DLA|projector', text + g('TECHNOLOGY'), re.I))))
+    return sorted(out.values(), key=lambda c: (not c['match'], not c['projector'], c['filter_in'], c['name'].lower()))
 
 def projector_state(j):
     st = dict(power=j.get('PW'))
@@ -627,7 +640,7 @@ class Meter:
                 time.sleep(.5)
                 while not self.q.empty(): buf += self.q.get()
                 if re.search('too bright', buf, re.I): raise MeterError('there is too much light for the meter. Move it a little further from the lens.')
-                raise MeterError('spotread: ' + buf.strip()[-400:] + '\n(Close AutoCal and HCFR if either is open: they hold the meter.)')
+                raise MeterError('spotread: ' + buf.strip()[-400:] + '\n(Close any other calibration software that is open: it may hold the meter.)')
         raise MeterError('spotread did not answer: ' + buf.strip()[-400:])
     def read(self):
         if SIM: return sim_read(self.pos)
@@ -696,7 +709,7 @@ def gstr(g): return ','.join(map(str, g)) if g is not None else 'none'
 RUN = {}        # what stays the same during a run: the projector's settings, the correction in use, ...
 def _log_file(S): return os.path.join(SESS_DIR, S['name'], 'measurements.jsonl')
 def begin_run(S, step, st, **more):
-    RUN.clear(); RUN.update(run='%s %s' % (now(), step), model=S.get('model'), ccss=S.get('ccss'), window=S.get('window'), sim=SIM, **more,
+    S['window'] = window_text(); RUN.clear(); RUN.update(run='%s %s' % (now(), step), model=S.get('model'), ccss=S.get('ccss'), window=S.get('window'), sim=SIM, **more,
                             **{k: st.get(k) for k in ('picture_mode', 'color_profile', 'gamma', 'dynamic_control', 'laser_current')})
 def log_reading(S, r):
     p = _log_file(S); new = not os.path.exists(p)
@@ -852,7 +865,7 @@ def blank():
 def check_picture(st):
     """before anything is changed or read"""
     if st['dynamic_control'] not in ('0', None): raise JvcError('Dynamic Control is on. It dims the laser on black, so contrast would read far too high. Turn it off (`dynamic-off` does that, and `restore` turns it back on), then start again.')
-    if st['signal'] == '0': raise JvcError('the projector has no signal. Put the receiver on the PGenerator\'s input, then start again.')
+    if st['signal'] == '0': raise JvcError('the projector has no signal. Make sure the PGenerator\'s picture is showing on it, then start again.')
 
 def to_natural(j, st):
     """for a picture mode that does not take BT.2020. Every mode has settings of its own, so what is found in Natural is
@@ -872,10 +885,15 @@ def prepare(j, S, st, temp, step, ready, **more):
     """the same for both baselines and the sweep: BT.2020, 0-255, the custom mode based on High Bright, gains and offsets 0"""
     note_found(j)
     prog('gaintest', detail='BT.2020, %s based on High Bright, gains and offsets 0' % TEMP_NAMES[temp])
-    wide = lambda: j.read('PMPR') == WIDE or j.set('PMPR', WIDE)
-    if not wide():
+    take = lambda c: j.read('PMPR') == c or j.set('PMPR', c)
+    before = j.read('PMPR')
+    if not take(WIDE):
         if st['picture_mode'] != NATURAL: st = to_natural(j, st)
-        if not wide(): p = j.read('PMPR'); print('  NOTE: the projector does not take Color Profile BT.2020, so it is measured in %s.' % PROFILES.get(p, p))
+        if not take(WIDE):                        # never whatever it happens to be in: that could put a filter in the light
+            if not take('03'): raise JvcError('it takes neither Color Profile BT.2020 (Normal) nor BT.709, so its light cannot be measured without a filter. Choose picture mode Natural in its menu, then start again.')
+            print('  NOTE: the projector does not take Color Profile BT.2020 (Normal), so it is measured in BT.709.')
+    if st['model_code'] in HAS_FILTER and before in (*FILTER_IN, '26'):
+        print('Color filter out of the light for this. It goes back with the Color Profile afterwards.'); nap(8)       # it is a moving part
     S['laser_current'] = laser_100(j); st = dict(st, laser_current=S['laser_current'])
     lev = j.read('ISIL')
     if lev is not None and lev != '1' and not j.set('ISIL', '1') and j.read('ISIL') != '3':
@@ -890,7 +908,7 @@ def prepare(j, S, st, temp, step, ready, **more):
     else: print('  NOTE: the projector does not say what the offsets of %s are. Check that they are 0.' % TEMP_NAMES[temp])
     now_ = dict(st, color_profile=j.read('PMPR')); sig = dict(input_level=j.read('ISIL'), signal_colorimetry=j.read('IFCM'), signal_color_space=j.read('IFXV'))
     if sig['signal_colorimetry'] not in (None, '8', '9'): print('  NOTE: the projector does not see the signal as BT.2020 (it reads %s). Does something between it and the PGenerator change it?' % sig['signal_colorimetry'])
-    if sig['signal_color_space'] not in (None, '0'): print('  NOTE: the projector gets YCbCr, not RGB. Set the receiver to pass the PGenerator through unchanged.')
+    if sig['signal_color_space'] not in (None, '0'): print('  NOTE: the projector gets YCbCr, not RGB. If the signal goes through a receiver, splitter or scaler, set that to pass it on unchanged.')
     begin_run(S, step, now_, **sig, **more)
     return now_
 
@@ -960,7 +978,7 @@ def cmd_check(a):
               % (st['signal'], st['picture_mode'], st['color_profile'], st['gamma'], st['dynamic_control'], st['laser_current']))
         print('  aperture %d; color temperature %s; gains %s' % (st['aperture'], TEMP_NAMES.get(st['temp'], st['temp']), gstr(st['gains'])))
         if st['dynamic_control'] not in ('0', None): print('  WARNING: Dynamic Control is on. Turn it off before measuring.')
-        if st['signal'] == '0': print('  WARNING: no signal. Is the receiver on "PGen"?')
+        if st['signal'] == '0': print('  WARNING: no signal. Is the PGenerator\'s picture showing on the projector?')
     finally: j.close()
     ver, meters = argyll_info(SPOTREAD)
     print('ArgyllCMS %s: %s' % (ver or 'MISSING', SPOTREAD or ARGYLL_URL)); print('meters: %s' % (', '.join(m['name'] for m in meters) or 'none connected'))
@@ -981,7 +999,7 @@ def cmd_new(a):
     os.makedirs(os.path.join(SESS_DIR, a.name), exist_ok=True)
     S = dict(name=a.name, created=now(), sim=SIM, spotread=SPOTREAD, ccss=ccss_name(),
              model=st['model'], model_code=st['model_code'], apertures=APERTURES,
-             window='10%% (%dx%d of 4096x2160)' % WINDOW, projector=JVC_HOST, start_state=st, laser_current=st['laser_current'],
+             projector=JVC_HOST, start_state=st, laser_current=st['laser_current'],
              readings=[], baseline={}, sweep={}, p_samples=[])
     save(S); open(os.path.join(SESS_DIR, 'current.txt'), 'w').write(a.name)
     print('%s, model code %s' % (st['model'], st['model_code']))
@@ -1245,16 +1263,26 @@ def chart(w, h, xs, series, lo, hi, step, fmt='{:,.0f}', labels=None):
         if v is not None: o.append(_t(X(i), Y(v) + dy, fmt.format(v), 14, c, w=600))
     for i, x in enumerate(xs): o.append(_t(X(i), h - 14, x, 15))
     return f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">{"".join(o)}</svg>'
+def span(v, n):
+    """(low, high, step) of an axis that fits these values, not starting at 0: for dots, where the distances matter"""
+    lo, hi = min(v), max(v); d = max(hi - lo, abs(hi) * .02, 1e-6) * 1.15; e = 10 ** math.floor(math.log10(d)) / 10
+    s = next(m * e for m in (1, 2, 2.5, 5, 10, 20, 25, 50, 100) if d / (m * e) <= n - .5); return s * math.floor(lo / s), s * math.ceil(hi / s), s
+def spread(labels, dx, dy):
+    """the labels (text, x, y) that fit without touching: the ends first, then the rest"""
+    order = [labels[0], labels[-1], *labels[1:-1]] if len(labels) > 2 else labels; kept = []
+    for l in order:
+        if all(abs(l[1] - o[1]) > dx or abs(l[2] - o[2]) > dy for o in kept): kept.append(l)
+    return kept
 def trade_chart(w, h, pts, unit):
     """contrast against brightness, a dot per aperture"""
     if not pts: return ''
-    L, R, T, Bm = 78, 40, 24, 44; hi, st = nice(max(p[2] for p in pts) * 1.12); xh = max(p[1] for p in pts) * 1.04; e = 10 ** math.floor(math.log10(xh)) / 10
-    xs = next(m * e for m in (1, 2, 5, 10, 20, 50) if xh / (m * e) <= 8)
-    X = lambda v: L + v / xh * (w - L - R); Y = lambda v: T + (hi - v) / hi * (h - T - Bm); o = []
-    for v in np.arange(0, hi + 1e-9, st): o.append(f'<path d="M{L} {Y(v):.1f}H{w - R}" stroke="{GR if v else "#3a424e"}"/>' + _t(L - 10, Y(v) + 6, '{:,.0f}'.format(v), 15, DIM, 'end'))
-    for v in np.arange(0, xh, xs): o.append(_t(X(v), h - 14, '%g %s' % (v, unit) if unit == 'nits' else '%g%%' % v, 15))
+    L, R, T, Bm = 78, 40, 28, 44; y0, y1, sy = span([p[2] for p in pts], 5); x0, x1, sx = span([p[1] for p in pts], 9)
+    X = lambda v: L + (v - x0) / (x1 - x0) * (w - L - R); Y = lambda v: T + (y1 - v) / (y1 - y0) * (h - T - Bm); o = []
+    for k in range(round((y1 - y0) / sy) + 1): v = y0 + k * sy; o.append(f'<path d="M{L} {Y(v):.1f}H{w - R}" stroke="{GR if k else "#3a424e"}"/>' + _t(L - 10, Y(v) + 6, '{:,.0f}'.format(v), 15, DIM, 'end'))
+    for k in range(round((x1 - x0) / sx) + 1): v = x0 + k * sx; o.append(_t(X(v), h - 14, '%g %s' % (v, unit) if unit == 'nits' else '%g%%' % v, 15))
     o.append('<path d="M' + 'L'.join('%.1f %.1f' % (X(b), Y(c)) for _, b, c in pts) + f'" fill="none" stroke="{BLUE}" stroke-width="3" stroke-linejoin="round"/>')
-    for a, b, c in pts: o.append(f'<circle cx="{X(b):.1f}" cy="{Y(c):.1f}" r="5" fill="{BLUE}" stroke="{BG}" stroke-width="2"/>' + _t(X(b), Y(c) - 13, a, 14, INK, w=600))
+    for a, b, c in pts: o.append(f'<circle cx="{X(b):.1f}" cy="{Y(c):.1f}" r="5" fill="{BLUE}" stroke="{BG}" stroke-width="2"/>')
+    for a, x, y in spread([(a, X(b) + 12, Y(c) - 12) for a, b, c in pts], 28, 16): o.append(_t(x, y, a, 14, INK, w=600))
     return f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">{"".join(o)}</svg>'
 def nice(hi):
     e = 10 ** math.floor(math.log10(hi)); s = next(m * e for m in (1, 2, 2.5, 5, 10) if hi / (m * e) <= 6)
@@ -1365,7 +1393,7 @@ def main():
     except Cancelled: print('Cancelled.'); sys.exit(5)
     except JvcError as e: sys.exit('PROJECTOR: %s' % e)
     except MeterError as e: sys.exit('METER: %s' % e)
-    except PgenError as e: sys.exit('PATTERN GENERATOR %s did not answer: %s (is the receiver on "PGen"?)' % (PGEN_HOST, e))
+    except PgenError as e: sys.exit('PATTERN GENERATOR %s did not answer: %s. Is it on, and on the same network?' % (PGEN_HOST, e))
 
 if __name__ == '__main__':
     main()

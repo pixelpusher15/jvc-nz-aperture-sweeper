@@ -1,32 +1,48 @@
 # JVC NZ Aperture Sweeper
 
-Measures a JVC DLA-NZ series laser projector at every lens aperture (0 to -15) at LD Power 100. It
-calibrates white to D65 (or any x, y) at each one, then records contrast and light. It needs only the projector, a
-PGenerator, an i1 Display Pro with ArgyllCMS's spotread, and a CCSS file for your model. No Home
-Assistant: the tool drives the projector over JVC's own network control.
+A Windows app that measures a JVC laser projector at every lens aperture, 0 to -15. At each one it
+calibrates white, then records brightness, contrast, the gains it took and the color of red, green and
+blue, so you can pick the aperture with the balance you like.
 
-Everything uses 10% windows from the PGenerator, and the meter always uses your CCSS. Argyll takes only
-one correction file per reading, so the tool applies the diffuser correction itself, on top of the CCSS
-reading.
+![The app with a finished sweep of a DLA-NZ500](docs/screenshot.png)
 
-**Tested so far:** written for a DLA-NZ500 (model code D8A2) and tested with a simulator; a full run on
-real hardware is still to come. The other NZ models use the same public network commands, but nobody
-has tried it on one yet. `check` shows what
-your projector reports; please open an issue with the result if it is not an NZ500.
+It talks straight to the projector and the PGenerator over your network, sets both up by itself, and puts
+them back the way it found them. Nothing else is needed: no home automation, no JVC software.
 
-## The app
+| Projector | |
+|---|---|
+| DLA-NZ500, RS1200 | Two full runs on a real one |
+| DLA-NZ700, RS2200 | Same network commands and the same settings. Supported, but **nobody has run it on one yet**: please open an issue and say how it went |
+| NZ7, NZ8, NZ9, NZ800, NZ900 | They use the same commands. Not tested |
 
-**First start.** You need Windows, [Python 3](https://www.python.org/downloads/), a PGenerator and a
-colorimeter such as the i1 Display Pro. Download this folder and double-click `Start Aperture Sweeper`
-(or `app.pyw`). The app gets the Python packages it needs with one click, then opens its setup window:
+**The NZ700's color filter.** It moves into the light with the Color Profiles *BT.2020 (Wide)* and *Off
+(Wide)*. The app always measures in *BT.2020 (Normal)*, which keeps the filter out, and your own profile
+comes back afterwards, filter and all. So the results are for the filter out. Use the correction file made
+for the filter off; if you have both, the app picks that one.
+
+## What you need
+
+- Windows and [Python 3](https://www.python.org/downloads/) (tick *Add python.exe to PATH* when installing)
+- A PGenerator (a Raspberry Pi pattern generator) whose picture reaches the projector, straight or through a
+  receiver. Tested with PGenerator 1.5. [PGenerator+](https://github.com/BigShoots/PGenerator-Plus) is a free,
+  maintained version of it; it should answer the same commands, but that is not tested
+- An i1 Display Pro or a similar colorimeter with a diffuser, on a stand
+- [ArgyllCMS](https://www.argyllcms.com/), which is free and reads the meter. Unzip it in Downloads and the app finds it
+- A correction file (CCSS) for your projector model. You can go without: contrast is fine, colors will be off
+
+## Starting
+
+Download this page's files (*Code*, then *Download ZIP*), unzip them, and double-click **Start Aperture
+Sweeper**. The app gets the Python packages it needs with one click, then opens its setup window and looks
+for the projector and the PGenerator on your home network:
 
 | Line | What the app does |
 |---|---|
-| Projector | *Find it* looks on your home network. Network control must be on in the projector's menu |
-| Pattern generator | *Find it* looks for the PGenerator |
-| ArgyllCMS | The free program that reads the meter. Found by itself on the PATH, with JVC's AutoCal, or unzipped in Downloads, for example; otherwise a button opens its download page |
+| Projector | Found by itself. Network control has to be on in the projector's menu. If it has a network password, the app asks for it |
+| Pattern generator | Found by itself |
+| ArgyllCMS | Found by itself on the PATH, with JVC's calibration software, or in Downloads; otherwise a button opens its download page |
 | Meter | Found by itself when plugged in. With several, you choose |
-| Correction file | A CCSS file, which teaches the meter your projector's light. *Choose* lists the ones on this computer, those for your model first. You can go without, but colors will then be off |
+| Correction file | Found by itself if there is one for your model; *Choose* lists them all |
 
 Each line turns green when it is ready. *Settings* opens the same window later.
 
@@ -40,8 +56,8 @@ While a step runs, the parts it does on its own are listed under it (connecting,
 reading, putting the projector back, the correction, the report), each ticked off as it finishes, with a
 progress bar for the readings and the apertures and an estimate of the time left.
 
-**Target white** is any x, y you type, with D75, D70, D65, D60 and DCI one click away. **Change
-gains in** is the one color temperature whose gains the app changes, Custom1 or Custom2. The choice is
+**Target white** is any x, y you type, with D75, D70, D65, D60 and DCI one click away. **Color
+Temp to use** is the one color temperature whose gains the app changes, Custom1 or Custom2. The choice is
 remembered.
 
 The rest happens by itself: the projector is checked when the app opens and before each measurement,
@@ -60,7 +76,7 @@ contrast chart, and a table of every aperture's gains, white error, contrast and
 
 The app runs `sweeper.py` for each step, so everything below also works from a command line.
 
-## Setting up
+## Setting up by hand
 
 1. Install Python 3, then numpy, keyring and pillow (`pip install -r requirements.txt`).
 2. Fill in the settings in the app, or copy `config.example.json` to `config.json` and fill it in. git
@@ -87,7 +103,7 @@ The same for both baselines and the sweep, so everything is measured in one stat
 | Where | Setting |
 |---|---|
 | PGenerator | RGB, full range (0-255), BT.2020, SDR |
-| Projector | Color Profile BT.2020 (the widest without a filter), Input Level Enhanced (0-255). If the picture mode doesn't take BT.2020: picture mode Natural |
+| Projector | Color Profile BT.2020 (Normal), the widest without a filter; Input Level Enhanced (0-255). If the picture mode doesn't take BT.2020: picture mode Natural |
 | Projector | LD Power 100 |
 | Projector | Color Temp Custom1 or Custom2, Correction High Bright, gains 0 0 0, offsets 0 0 0 |
 
@@ -136,15 +152,15 @@ It saves nothing to the projector's calibration memory.
 
 ## Before a run
 
-- Projector at **LD Power 100**, and on for 15 to 20 minutes (recommended). The tool says so if the
-  light is still changing during a baseline.
-- Gamma 2.4. The rest is set for you (see below). If
-  Dynamic Control is on, the app offers to turn it off, and turns it back on when the sweep is finished
+- Projector on for 15 to 20 minutes, best at LD Power 100 (recommended). The tool sets LD Power to 100 if it
+  isn't, and says so if the light is still changing during a baseline.
+- If Dynamic Control is on, the app offers to turn it off, and turns it back on when the sweep is finished
   or you close the app. The tool won't measure without a signal.
-- Receiver on input **PGen**.
-- AutoCal and HCFR closed: either one holds the meter.
-- **Home Assistant's JVC integration off** (or any other controller): the projector takes one
-  network connection at a time and refuses the tool while another is connected.
+- The PGenerator's picture showing on the projector. If it goes through a receiver, that has to pass it on
+  unchanged.
+- Other calibration software closed: it holds the meter.
+- **Nothing else connected to the projector over the network**, such as home automation or a control
+  system: it takes one connection at a time and refuses the tool while another is connected.
 - **Network password.** If the projector has one, the tool asks for it the first time it connects
   (run it in a terminal such as PowerShell; nothing shows as you type). Once the projector accepts it,
   it is kept in your system's own password store: Windows Credential Manager, the macOS Keychain, or
@@ -180,7 +196,7 @@ so they show close to its own gamut.
 
 ## Placing the meter
 
-- **Screen:** on its stand facing the screen, aimed at the middle of the 10% window, as for HCFR. Step 1
+- **Screen:** on its stand facing the screen, aimed at the middle of the 10% window. Step 1
   shows live nits while you aim it, and says when the reading is steady.
 - **Beam:** diffuser over the sensor, the meter in the beam facing the lens, inside the white window.
   Step 2 shows live lux while you place it (`baseline --pos beam --aim` on the command line). Get it as
