@@ -112,6 +112,9 @@ projector says it receives, and warns if it isn't BT.2020 in RGB.
    - sets the aperture and waits for the motor
    - reads white and works out the Gain red, green and blue that make it D65 (the brightest channel
      stays at 0, because the gains only go down)
+   - first finds, once per sweep, where each gain starts to work (about 20 seconds). On an NZ500 red does
+     nothing from 0 to about -16: full white looks the same anywhere in there, but darker grays would turn
+     reddish, so the gain is kept at the point where it starts to work
    - sets those gains and reads white again to check them, until white is within dE 0.5 (ITP),
      usually in 1 or 2 rounds
    - reads black twice, white once more, then red, green and blue (to see whether the aperture moves

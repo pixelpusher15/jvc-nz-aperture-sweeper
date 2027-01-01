@@ -162,7 +162,9 @@ def sim_read(pos):
     a = -_sim['ap']
     P = _SIM_P * np.array([1 - .004 * a, 1, 1 + .009 * a]) * (1 - .045 * a) * 150 / 1.17
     g = _sim['gains'].get(_sim['temp'], [0, 0, 0])
-    f = np.array(_SIM_TEMP[_sim['corr'].get(_sim['temp'], _sim['temp'])]) * ((256 + np.array(g, float)) / 256) ** 1.6
+    f = ((256 + np.array(g, float)) / 256) ** 1.6
+    clip = float(os.environ.get('SWEEP_SIM_CLIP', 0)); f[0] = min(1, f[0] / ((256 + clip) / 256) ** 1.6)      # red has no effect above this gain
+    f = np.array(_SIM_TEMP[_sim['corr'].get(_sim['temp'], _sim['temp'])]) * f
     rgb = np.array(PATTERNS[_sim['pattern']]) / 255.0
     black = P.sum(1) / (24000 * (1 + .1 * a))
     v = P @ (rgb * f) + black
@@ -910,14 +912,29 @@ def laser_100(j):
     return LASER_100
 
 # ---------------------------------------------------------------- white calibration math
-def next_gains(P, W, g, p):
-    """P: primaries (columns); W: white read at gains g. Gains that bring white to the target, brightest channel at 0.
+def next_gains(P, W, g, p, tops=(0, 0, 0)):
+    """P: primaries (columns); W: white read at gains g. Gains that bring white to the target, with the
+    brightest channel at its top: 0, or the gain above which it does nothing (find_tops).
     Only the primaries' colors matter here, not their brightness, so P can come from any aperture."""
     c = np.linalg.solve(P, W)
     t = np.linalg.solve(P, target_xyz())
     if np.any(c <= 0) or np.any(t <= 0): raise ValueError('primaries do not add up to white; check the meter position')
-    k = (256 + np.array(g, float)) * (t / c) ** (1 / p)
-    return [int(x) for x in np.clip(np.round(256 * k / k.max() - 256), GAIN_MIN, GAIN_MAX)]
+    top = 256 + np.array(tops, float)
+    k = np.minimum(256 + np.array(g, float), top) * (t / c) ** (1 / p)
+    return [int(x) for x in np.clip(np.round(k * (top / k).min() - 256), GAIN_MIN, GAIN_MAX)]
+
+def find_tops(look, P, W0):
+    """the highest gain of each channel that still does something. On an NZ500 red gave the same light from 0 down to about -16:
+    full white looks right anywhere in there, but darker grays, where red is not maxed out, would not. look(gains): white at
+    those gains. The channels are searched side by side, since each one's light can be told apart."""
+    c0 = np.linalg.solve(P, W0); lo, hi = [-40] * 3, [0] * 3       # at lo it has dropped, at hi it has not
+    while any(h - l > 1 for l, h in zip(lo, hi)):
+        g = [(l + h) // 2 for l, h in zip(lo, hi)]; c = np.linalg.solve(P, look(g))
+        for i in range(3):
+            if hi[i] - lo[i] > 1:
+                if c[i] > .993 * c0[i]: hi[i] = g[i]
+                else: lo[i] = g[i]
+    return [h if h <= -4 else 0 for h in hi]                      # a few steps are within what a reading can tell
 
 def learn_p(S, P, W1, g1, W2, g2):
     """light vs gain, from two whites at one aperture"""
@@ -1099,7 +1116,7 @@ def cmd_sweep(a):
         if fit.get('meter') and fit['meter'] != m.name:
             raise MeterError('the diffuser correction was made with another meter (%s). Do the screen and beam readings again with this one (%s).' % (fit['meter'], m.name))
         S['meter'] = m.name
-        P = None
+        P = None; tops = [0, 0, 0]
         for k, ap in enumerate(todo):
             _count[:] = [k, len(todo)]; here = 'aperture %d' % ap
             prog('aperture', k, len(todo), '%s · moving the aperture' % here)
@@ -1122,13 +1139,21 @@ def cmd_sweep(a):
                     S['start_vs_high_bright_light'] = lr = round(float(W[1] / fit['nits']), 4)
                     if abs(lr - 1) > .05: print('  NOTE: aperture 0 reads %.0f%% of the light it had in the beam reading. If the meter was moved since, the nits on screen are off: do step 2 again.' % (100 * lr))
                 if off > 2: print('  NOTE: %s at gains 0 is %.1f dE from High Bright as measured on the screen. Check its Correction is High Bright.' % (TEMP_NAMES[temp], off))
+                def look(x):
+                    nonlocal g
+                    j.set_gains(x); g = x
+                    return measure(S, m, ctx(), ['W'], M, stage='aperture', detail='finding where the gains start to work')['W'][0]
+                tops = S['gain_tops'] = find_tops(look, P, W)
+                for n, v in zip(('red', 'green', 'blue'), tops):
+                    if v: print('  NOTE: gain %s does nothing from 0 down to %d, so %d is used as its highest.' % (n, v, v))
+                g = list(tops); j.set_gains(g)
             while True:
                 e = white_dE(W); rounds.append(dict(gains=list(g), W=W.tolist(), dE=round(e, 3)))
                 prog('aperture', k, len(todo), '%s · round %d · white error %.2f' % (here, len(rounds), e))
                 x, y = xy(W)
                 print('  aperture %3d  gains %-12s white x %.4f y %.4f  Y %8.2f  error %.2f' % (ap, gstr(g), x, y, W[1], e))
                 if e < DE_OK: status = 'calibrated'; break
-                nxt = next_gains(P, W, g, p_now(S))
+                nxt = next_gains(P, W, g, p_now(S), tops)
                 if nxt == g: status = 'best the gain steps allow'; break
                 if len(rounds) >= MAX_ROUNDS: status = 'not calibrated after %d rounds' % MAX_ROUNDS; break
                 j.set_gains(nxt); W_old, g_old = W, g; g = nxt
