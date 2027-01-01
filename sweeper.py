@@ -50,7 +50,7 @@ def find_spotread():
     return ''
 class ConfigError(ValueError): pass
 def _settings():
-    c = dict(projector='', pgenerator='', ccss='', spotread='', model_name='', aperture_min=-15, password_style='hash', meter='',
+    c = dict(projector='', pgenerator='', ccss='', spotread='', model_name='', model_code='', filter='out', aperture_min=-15, password_style='hash', meter='',
              sessions=os.path.join(HERE, 'sessions'))
     f = os.environ.get('SWEEP_CONFIG', os.path.join(HERE, 'config.json'))
     if os.path.exists(f):
@@ -76,6 +76,7 @@ except ConfigError as e:
 SESS_DIR, SPOTREAD = CFG['sessions'], CFG['spotread']
 NO_CCSS = CFG['ccss'].strip().lower() == 'none'       # chosen on purpose: read without a correction file
 CCSS = '' if NO_CCSS else CFG['ccss']
+FILTER = 'in' if str(CFG['filter']).strip().lower() in ('in', 'on') else 'out'      # measure with the color filter in the light, or out of it
 def ccss_name(): return 'none' if NO_CCSS else os.path.basename(CCSS) if CCSS else 'sim.ccss' if SIM else ''
 PGEN_HOST = CFG['pgenerator'] or ('pgenerator.sim' if SIM else '')
 JVC_HOST = CFG['projector'] or ('projector.sim' if SIM else '')
@@ -85,6 +86,12 @@ EDGE = next((e for e in (os.path.join(os.environ.get(k, ''), 'Microsoft', 'Edge'
 MODELS = {'D8A2': 'DLA-NZ500', 'D8A1': 'DLA-NZ700', 'B8A2': 'DLA-NZ800', 'B8A1': 'DLA-NZ900', 'B5A3': 'DLA-NZ7', 'B5A2': 'DLA-NZ8', 'B5A1': 'DLA-NZ9'}
 HAS_FILTER = ('D8A1', 'B8A2', 'B8A1', 'B5A2', 'B5A1')         # models with a color filter that some Color Profiles move into the light
 FILTER_IN = ('0B', '25')                  # those profiles: BT.2020 (Wide) and Off (Wide)
+def filter_for(code):
+    """'in' or 'out', as chosen; None for a model without a filter"""
+    return FILTER if code in HAS_FILTER else None
+def ccss_filter(name):
+    """what a correction file's name says it was made with: 'in', 'out' or None"""
+    m = re.search(r'filter[\s_-]*(on|in|off|out)(?![a-z])', name, re.I); return None if not m else 'in' if m.group(1).lower() in ('on', 'in') else 'out'
 def need(value, what):
     if not value and not SIM: sys.exit('Set %s in config.json (copy config.example.json to start).' % what)
     return value
@@ -546,8 +553,8 @@ def list_ccss(spotread='', model=''):
             about = g('DISPLAY') or g('DESCRIPTOR') or g('TECHNOLOGY'); name = os.path.splitext(os.path.basename(f))[0]
             text = name + ' ' + about
             out.setdefault((name, os.path.getsize(f)), dict(path=os.path.normpath(f), name=name, about=about, technology=g('TECHNOLOGY'),
-                match=bool(num and re.search(num.group(1) + r'(?!\d)', text)), filter_in=bool(re.search(r'filter[\s_-]*(on|in)(?![a-z])', name, re.I)), projector=bool(re.search(r'JVC|DLA|projector', text + g('TECHNOLOGY'), re.I))))
-    return sorted(out.values(), key=lambda c: (not c['match'], not c['projector'], c['filter_in'], c['name'].lower()))
+                match=bool(num and re.search(num.group(1) + r'(?!\d)', text)), filter=ccss_filter(name), projector=bool(re.search(r'JVC|DLA|projector', text + g('TECHNOLOGY'), re.I))))
+    return sorted(out.values(), key=lambda c: (not c['match'], not c['projector'], c['filter'] not in (None, FILTER), c['name'].lower()))
 
 def projector_state(j):
     st = dict(power=j.get('PW'))
@@ -886,14 +893,17 @@ def prepare(j, S, st, temp, step, ready, **more):
     note_found(j)
     prog('gaintest', detail='BT.2020, %s based on High Bright, gains and offsets 0' % TEMP_NAMES[temp])
     take = lambda c: j.read('PMPR') == c or j.set('PMPR', c)
-    before = j.read('PMPR')
-    if not take(WIDE):
+    before = j.read('PMPR'); filt = filter_for(st['model_code']); want = FILTER_IN[0] if filt == 'in' else WIDE
+    if filt and not NO_CCSS and ccss_filter(ccss_name()) not in (None, filt):
+        raise MeterError('the correction file %s was made with the color filter %s the light, and this is set to measure with it %s. Choose the other file in Settings.' % (ccss_name(), *(('in', 'out') if filt == 'out' else ('out of', 'in'))))
+    if not take(want):
         if st['picture_mode'] != NATURAL: st = to_natural(j, st)
-        if not take(WIDE):                        # never whatever it happens to be in: that could put a filter in the light
+        if not take(want):                        # never whatever it happens to be in: that could have the filter the wrong way
+            if filt == 'in': raise JvcError('it does not take Color Profile BT.2020 (Wide), the one that puts the color filter in the light. Choose picture mode Natural in its menu, then start again.')
             if not take('03'): raise JvcError('it takes neither Color Profile BT.2020 (Normal) nor BT.709, so its light cannot be measured without a filter. Choose picture mode Natural in its menu, then start again.')
             print('  NOTE: the projector does not take Color Profile BT.2020 (Normal), so it is measured in BT.709.')
-    if st['model_code'] in HAS_FILTER and before in (*FILTER_IN, '26'):
-        print('Color filter out of the light for this. It goes back with the Color Profile afterwards.'); nap(8)       # it is a moving part
+    if filt and (before == '26' or (before in FILTER_IN) != (filt == 'in')):
+        print('Color filter %s the light for this. It goes back with the Color Profile afterwards.' % ('into' if filt == 'in' else 'out of')); nap(8)       # it is a moving part
     S['laser_current'] = laser_100(j); st = dict(st, laser_current=S['laser_current'])
     lev = j.read('ISIL')
     if lev is not None and lev != '1' and not j.set('ISIL', '1') and j.read('ISIL') != '3':
@@ -909,7 +919,7 @@ def prepare(j, S, st, temp, step, ready, **more):
     now_ = dict(st, color_profile=j.read('PMPR')); sig = dict(input_level=j.read('ISIL'), signal_colorimetry=j.read('IFCM'), signal_color_space=j.read('IFXV'))
     if sig['signal_colorimetry'] not in (None, '8', '9'): print('  NOTE: the projector does not see the signal as BT.2020 (it reads %s). Does something between it and the PGenerator change it?' % sig['signal_colorimetry'])
     if sig['signal_color_space'] not in (None, '0'): print('  NOTE: the projector gets YCbCr, not RGB. If the signal goes through a receiver, splitter or scaler, set that to pass it on unchanged.')
-    begin_run(S, step, now_, **sig, **more)
+    begin_run(S, step, now_, color_filter=filt, **sig, **more)
     return now_
 
 def signal_back(j, st):
@@ -998,7 +1008,7 @@ def cmd_new(a):
     finally: j.close()
     os.makedirs(os.path.join(SESS_DIR, a.name), exist_ok=True)
     S = dict(name=a.name, created=now(), sim=SIM, spotread=SPOTREAD, ccss=ccss_name(),
-             model=st['model'], model_code=st['model_code'], apertures=APERTURES,
+             model=st['model'], model_code=st['model_code'], filter=filter_for(st['model_code']), apertures=APERTURES,
              projector=JVC_HOST, start_state=st, laser_current=st['laser_current'],
              readings=[], baseline={}, sweep={}, p_samples=[])
     save(S); open(os.path.join(SESS_DIR, 'current.txt'), 'w').write(a.name)
@@ -1065,7 +1075,7 @@ def cmd_fit(a):
         rows.append(dict(color=n, screen_xy=[round(c, 4) for c in xy(Sc[i])], beam_xy=[round(c, 4) for c in xy(L[i])],
                          diffuser_shift_dE=round(dE_scaled(L[i] * sc, Sc[i], Y), 2), after_correction_dE=round(dE_scaled(M @ L[i], Sc[i], Y), 2)))
     if S.get('meter_screen') != S.get('meter_beam'): sys.exit('The two baselines were read with different meters: do them again with one.')
-    C = dict(made=now(), session=S['name'], ccss=S['ccss'], meter=S.get('meter_beam'), meter_flags_beam=POS_FLAGS['beam'], meter_flags_screen=POS_FLAGS['screen'],
+    C = dict(made=now(), filter=S.get('filter'), session=S['name'], ccss=S['ccss'], meter=S.get('meter_beam'), meter_flags_beam=POS_FLAGS['beam'], meter_flags_screen=POS_FLAGS['screen'],
              note='Multiply XYZ read with the CCSS named here through the diffuser (spotread -a) by this matrix to get XYZ as read off the screen. '
                   'Colors hold anywhere in the beam and at any aperture; brightness only with the meter where it was for the beam baseline.',
              lux=round(float(L[3][1]), 3), nits=round(float(Y), 3), lux_per_nit=round(float(L[3][1] / Y), 5),
@@ -1084,12 +1094,13 @@ def cmd_fit(a):
 
 def same_ccss(S):
     if S['ccss'] != ccss_name(): sys.exit('The correction file is now %s; this session used %s. Start a new session.' % (ccss_name(), S['ccss']))
+    if S.get('filter') != filter_for(S.get('model_code')): sys.exit('This session was measured with the color filter %s. Start a new session.' % S.get('filter'))
 def shared_fit():
     """the last diffuser correction, if it was made with the correction file in use now"""
     try:
         with open(os.path.join(SESS_DIR, 'diffuser_correction.json'), encoding='utf8') as f: C = json.load(f)
     except (OSError, ValueError): return None
-    return C if C.get('ccss') == ccss_name() else None
+    return C if C.get('ccss') == ccss_name() and C.get('filter') in (None, FILTER) else None
 
 def sweep_set(S):
     """target, mode and correction of the latest sweep"""
@@ -1299,7 +1310,7 @@ def cmd_report(a):
     rows = []
     for ap in aps:
         f = F[str(ap)]
-        rows.append(dict(aperture=ap, contrast=f['contrast'], nits_on_screen=f.get('nits'), black_nits=f.get('black_nits'), lux_at_meter=f.get('lux'), contrast_approximate=f.get('black_at_meter_limit'), white_Y=round(f['W'][1], 3), black_Y=round(f['K'][1], 6),
+        rows.append(dict(aperture=ap, color_filter=S.get('filter'), contrast=f['contrast'], nits_on_screen=f.get('nits'), black_nits=f.get('black_nits'), lux_at_meter=f.get('lux'), contrast_approximate=f.get('black_at_meter_limit'), white_Y=round(f['W'][1], 3), black_Y=round(f['K'][1], 6),
                          light_pct_of_ap0=round(100 * f['W'][1] / W0, 1) if W0 else None, gain_red=f['gains'][0], gain_green=f['gains'][1],
                          gain_blue=f['gains'][2], white_dE_start=f['dE_start'], white_dE_end=f['white_dE'], rounds=len(f['rounds']),
                          **{'%s_%s' % (n, c): round(v, 4) for n, p in (('red', 'R'), ('green', 'G'), ('blue', 'B')) for c, v in zip('xy', xy(f['primaries'][p]) if f.get('primaries') else ())},
@@ -1310,7 +1321,7 @@ def cmd_report(a):
     xs = [str(ap) for ap in aps]
     cs = [r['contrast'] for r in rows]
     top, st = nice(max([v for v in cs if v] or [1]) * 1.12)
-    con = chart(1480, 360, xs, [(cs, BLUE)], 0, top, st, labels=[(i, v, INK) for i, v in enumerate(cs)])
+    con = chart(720, 300, xs, [(cs, BLUE)], 0, top, st, labels=[(i, v, INK) for i, v in enumerate(cs) if i % 3 == 0])
     lp = [r['light_pct_of_ap0'] for r in rows]
     light = chart(720, 300, xs, [(lp, BLUE)], 0, 100, 20, '{:.0f}%', labels=[(i, v, INK) for i, v in enumerate(lp) if i % 3 == 0 and i])
     nt = [r['nits_on_screen'] for r in rows]; has_nits = all(nt)
@@ -1320,27 +1331,23 @@ def cmd_report(a):
     gr = [[r['gain_' + c] for r in rows] for c in ('red', 'green', 'blue')]
     lo = min([v for s in gr for v in s if v is not None] or [-10]); lo, gs = -nice(max(10, -lo) * 1.1)[0], nice(max(10, -lo) * 1.1)[1]
     gains = chart(720, 300, xs, [(gr[0], RED), (gr[1], GREEN), (gr[2], BLUE2)], lo, 0, gs, '{:.0f}')
-    eb = [r['white_dE_start'] for r in rows]; ea = [r['white_dE_end'] for r in rows]
-    etop, es = nice(max([v for v in eb + ea if v] or [1]) * 1.15)
-    err = chart(720, 300, xs, [(eb, DIM), (ea, BLUE)], 0, etop, es, '{:.1f}', labels=[(i, v, SUB) for i, v in enumerate(eb)])
-    fit = '<p>Not made yet.</p>'
-    if S.get('fit'):
-        C = S['fit']
-        fit = ('<table><tr><th>Color</th><th>Screen x, y</th><th>Diffuser x, y</th><th>Shift</th></tr>' +
-               ''.join('<tr><td>%s</td><td>%.4f, %.4f</td><td>%.4f, %.4f</td><td>%.2f</td></tr>' % (r['color'].capitalize(), *r['screen_xy'], *r['beam_xy'], r['diffuser_shift_dE']) for r in C['check']) +
-               '</table><p class="f">Aperture 0, High Bright, the same meter and correction file on both. Shift is dE ITP with brightness matched; the correction takes it to zero. Baselines %.0f min apart.</p>' % C['minutes_between_baselines'])
-    else: fit = '<p class="f">Correction from %s.</p>' % S.get('fit_used', {}).get('source', 'an earlier session')
+    ea = [r['white_dE_end'] for r in rows]; etop, es = nice(max([v for v in ea if v] + [DE_OK]) * 1.15)
+    err = chart(720, 300, xs, [(ea, BLUE)], 0, etop, es, '{:.1f}')
+    table = ('<table><tr><th>Aperture</th><th>%s</th><th>Contrast</th><th>White dE</th><th>Gains R / G / B</th></tr>' % ('Nits' if has_nits else 'Light') +
+             ''.join('<tr><td>%d</td><td>%s</td><td>%s%s</td><td>%.2f</td><td>%d / %d / %d</td></tr>' % (r['aperture'], '%.1f' % r['nits_on_screen'] if has_nits else '%s%%' % (r['light_pct_of_ap0'] or '-'),
+                     '\u2248 ' if r['contrast_approximate'] else '', '{:,}:1'.format(r['contrast']) if r['contrast'] else '-', r['white_dE_end'], r['gain_red'], r['gain_green'], r['gain_blue']) for r in rows) + '</table>')
+    filt = {'in': ' with the color filter in the light', 'out': ' with the color filter out of the light'}.get(S.get('filter'), '')
     leg = lambda items: '<div class="leg">' + ''.join(f'<span><b class="k" style="background:{c}"></b>{n}</span>' for c, n in items) + '</div>'
-    css = f'''*{{box-sizing:border-box}}body{{margin:0;background:{BG};color:{INK};font-family:"Segoe UI",sans-serif;padding:48px 60px;width:1600px}}h1{{font-size:44px;margin:0 0 8px;font-weight:700}}p{{margin:0;color:{SUB};font-size:20px;line-height:1.45}}h2{{font-size:25px;margin:34px 0 4px;font-weight:600}}.leg{{display:flex;gap:30px;margin:10px 0 8px;font-size:18px;color:{INK}}}.leg span{{display:flex;align-items:center;gap:10px}}b.k{{width:26px;height:6px;border-radius:3px;display:inline-block}}.r{{display:flex;justify-content:space-between}}svg{{display:block;font-family:"Segoe UI",sans-serif}}table{{border-collapse:collapse;font-size:17px;margin-top:8px;font-variant-numeric:tabular-nums}}td,th{{padding:8px 14px;text-align:right;color:{SUB};font-weight:400;border-bottom:1px solid {GR}}}td:first-child,th:first-child{{text-align:left;color:{INK}}}.f{{font-size:16px;margin-top:10px}}'''
+    css = f'''*{{box-sizing:border-box}}body{{margin:0;background:{BG};color:{INK};font-family:"Segoe UI",sans-serif;padding:48px 60px;width:1600px}}h1{{font-size:44px;margin:0 0 8px;font-weight:700}}p{{margin:0;color:{SUB};font-size:20px;line-height:1.45}}h2{{font-size:25px;margin:34px 0 4px;font-weight:600}}.leg{{display:flex;gap:30px;margin:10px 0 8px;font-size:18px;color:{INK}}}.leg span{{display:flex;align-items:center;gap:10px}}b.k{{width:26px;height:6px;border-radius:3px;display:inline-block}}.r{{display:flex;justify-content:space-between}}svg{{display:block;font-family:"Segoe UI",sans-serif}}table{{border-collapse:collapse;font-size:17px;margin-top:8px;font-variant-numeric:tabular-nums}}td,th{{padding:8px 14px;text-align:right;color:{SUB};font-weight:400;border-bottom:1px solid {GR}}}td:first-child,th:first-child{{text-align:left;color:{INK}}}td{{color:{INK}}}.r table{{width:100%}}.f{{font-size:16px;margin-top:10px}}'''
     temp = TEMP_NAMES.get(W['temp'], ''); prof = F[str(aps[0])].get('color_profile')
     html = f'''<meta charset="utf-8"><style>{css}</style><h1>JVC {S.get('model', '')} at every lens aperture</h1>
-<p>LD Power 100, Color Profile {PROFILES.get(prof, prof)}, gains changed in {temp} from High Bright, white calibrated to {target_name(W['target'])} with Gain red, green and blue at each aperture. 10% window, {S.get('meter', 'meter')} in the beam with its diffuser, {'no correction file' if S['ccss'] == 'none' else 'CCSS ' + S['ccss']} plus a diffuser correction made against the screen.{' SIMULATED DATA.' if S.get('sim') else ''}</p>
-<h2>Contrast, full white window against full black</h2>{con}
+<p>LD Power 100, Color Profile {PROFILES.get(prof, prof)}{filt}. White calibrated to {target_name(W['target'])} at each aperture with the gains of {temp}, based on High Bright. Contrast is a 10% white window against full black, measured in the beam.{' Nits are estimates for this screen and image size.' if has_nits else ''}{' SIMULATED DATA.' if S.get('sim') else ''}</p>
 <h2>Contrast against brightness, one dot per aperture</h2>{trade}
-<div class="r"><div><h2>{lname}</h2>{light}</div>
-<div><h2>Gains that give {target_name(W['target'])}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div></div>
-<div class="r"><div><h2>White error, dE ITP</h2>{leg([(DIM, 'On arriving at the aperture'), (BLUE, 'After calibration')])}{err}</div>
-<div style="width:720px"><h2>Diffuser correction</h2>{fit}</div></div>'''
+<div class="r"><div style="width:700px"><h2>Every aperture</h2>{table}{'<p class="f">\u2248: black was at the limit of what the meter can read, so the contrast is approximate.</p>' if any(r['contrast_approximate'] for r in rows) else ''}</div>
+<div><h2>Contrast</h2>{con}<h2>{lname}</h2>{light}</div></div>
+<div class="r"><div><h2>Gains that give {target_name(W['target'])}</h2>{leg([(RED, 'Red'), (GREEN, 'Green'), (BLUE2, 'Blue')])}{gains}</div>
+<div><h2>White error after calibration, dE ITP</h2><div class="leg"><span style="color:{SUB}">Lower is better. The aim is under {DE_OK}</span></div>{err}</div></div>
+<p class="f" style="margin-top:28px">{S.get('meter', 'meter')}, {'no correction file' if S['ccss'] == 'none' else 'correction file ' + S['ccss']}. Measured {max(f['t'] for f in F.values())[:10]} with JVC NZ Aperture Sweeper.</p>'''
     hp = os.path.join(d, 'report.html'); open(hp, 'w', encoding='utf8').write(html)
     png = os.path.join(d, 'report.png')
     if os.path.exists(png): os.remove(png)
@@ -1348,7 +1355,7 @@ def cmd_report(a):
         prof = os.path.join(d, '.edge-profile')
         try:
             subprocess.run([EDGE, '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--force-device-scale-factor=1.25',
-                            '--user-data-dir=' + prof, '--window-size=1600,1960', '--screenshot=' + png, 'file:///' + hp.replace('\\', '/')],
+                            '--user-data-dir=' + prof, '--window-size=1600,1890', '--screenshot=' + png, 'file:///' + hp.replace('\\', '/')],
                            timeout=40, capture_output=True)
         except subprocess.TimeoutExpired: pass
         for _ in range(40):                   # Edge hands off and writes the file a moment later

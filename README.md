@@ -15,10 +15,11 @@ them back the way it found them. Nothing else is needed: no home automation, no 
 | DLA-NZ700, RS2200 | Same network commands and the same settings. Supported, but **nobody has run it on one yet**: please open an issue and say how it went |
 | NZ7, NZ8, NZ9, NZ800, NZ900 | They use the same commands. Not tested |
 
-**The NZ700's color filter.** It moves into the light with the Color Profiles *BT.2020 (Wide)* and *Off
-(Wide)*. The app always measures in *BT.2020 (Normal)*, which keeps the filter out, and your own profile
-comes back afterwards, filter and all. So the results are for the filter out. Use the correction file made
-for the filter off; if you have both, the app picks that one.
+**The NZ700's color filter.** You choose whether to measure with it out of the light or in it, at the top of
+the app (it only shows for models that have one). Out is *Color Profile BT.2020 (Normal)*, in is *BT.2020
+(Wide)*; the app sets the one you chose and gives you back your own profile afterwards, filter and all. The
+light is a different one with the filter in, so each choice has its own correction file, which the app
+switches with it if both are on your computer, and its own session. The report says which it was.
 
 ## What you need
 
@@ -89,6 +90,7 @@ The app runs `sweeper.py` for each step, so everything below also works from a c
 | `ccss` | Path to the CCSS file for your model, or `none` |
 | `meter` | The meter's name as Argyll lists it. Empty: the first one |
 | `spotread` | Path to ArgyllCMS's `spotread`. Empty: found by itself |
+| `filter` | `out` (the default) or `in`: where the color filter is while measuring, on models that have one |
 | `model_name` | Name for reports, if the tool doesn't know your model code (it shows a note if so) |
 | `aperture_min` | The lowest aperture, -15 on the models known so far |
 | `password_style` | `hash` (the default) for newer models such as the NZ500 and NZ700; `plain` for the 2021 models such as the NZ7, NZ8 and NZ9, whose password login is a menu setting that sends it unscrambled. If one is refused, try the other |
@@ -103,7 +105,7 @@ The same for both baselines and the sweep, so everything is measured in one stat
 | Where | Setting |
 |---|---|
 | PGenerator | RGB, full range (0-255), BT.2020, SDR |
-| Projector | Color Profile BT.2020 (Normal), the widest without a filter; Input Level Enhanced (0-255). If the picture mode doesn't take BT.2020: picture mode Natural |
+| Projector | Color Profile BT.2020 (Normal), or BT.2020 (Wide) with the color filter in; Input Level Enhanced (0-255). If the picture mode doesn't take BT.2020: picture mode Natural |
 | Projector | LD Power 100 |
 | Projector | Color Temp Custom1 or Custom2, Correction High Bright, gains 0 0 0, offsets 0 0 0 |
 
@@ -179,6 +181,14 @@ projector's own: light in the room lowers it on the screen.
 
 *Contrast against brightness* (in the app and the report) puts one dot per aperture, to pick the
 balance you like.
+
+## The report
+
+Made at the end of a sweep, as a picture and a web page; *Open report* shows it. This one is a DLA-NZ500:
+
+![A finished report](docs/report.png)
+
+In this run red's gain reads 0 from -11 to -15. That was a mistake since fixed: read it as about -16.
 
 ## What is saved
 

@@ -98,6 +98,7 @@ SUBS = {
 }
 
 
+FILTERS = {'Out of the light': 'out', 'In the light': 'in'}
 def read_config():
     try:
         with open(CONFIG, encoding='utf-8-sig') as f: return json.load(f)
@@ -581,20 +582,20 @@ class Setup:
         """the only file here for this very model: use it, unless one was chosen"""
         if self.ccss: return
         m = [c for c in sweeper.list_ccss(getattr(self, 'found_spotread', ''), self.model) if c['match']]
-        m = [c for c in m if not c['filter_in']] or m           # the app measures with the filter out of the light
+        m = [c for c in m if c['filter'] in (None, sweeper.FILTER)] or m
         if len(m) == 1: self.ccss = m[0]['path']; self.show_ccss('Chosen for your %s, the only one here for it.' % self.model)
         elif m: self.show_ccss()
     def show_ccss(self, note=''):
         c = self.ccss; p = os.path.expandvars(c)
         if c.lower() == 'none': self.l_ccss.configure(text='None'); self.mark('ccss', 'done', 'Colors will be off: a laser projector\'s light differs from what the meter expects. Contrast is fine.')
-        elif c and os.path.exists(p) and re.search(r'filter[\s_-]*(on|in)(?![a-z])', os.path.basename(p), re.I): self.l_ccss.configure(text=os.path.splitext(os.path.basename(p))[0]); self.mark('ccss', 'fail', 'This one is for the color filter in the light, and the app measures with it out. Choose the Filter Off one.')
+        elif c and os.path.exists(p) and sweeper.ccss_filter(os.path.basename(p)) not in (None, sweeper.FILTER): self.l_ccss.configure(text=os.path.splitext(os.path.basename(p))[0]); self.mark('ccss', 'fail', 'This one was made with the color filter %s the light, and the app is set to measure with it %s. Choose the other one.' % (('in', 'out') if sweeper.FILTER == 'out' else ('out of', 'in')))
         elif c and os.path.exists(p): self.l_ccss.configure(text=os.path.splitext(os.path.basename(p))[0]); self.mark('ccss', 'done', note or 'Teaches the meter your projector\'s light.')
         elif c: self.l_ccss.configure(text='Not found'); self.mark('ccss', 'fail', 'The file is gone: %s' % p)
         else: self.l_ccss.configure(text='Not chosen'); self.mark('ccss', 'todo', 'Teaches the meter your projector\'s light. Choose lists the ones on this computer, yours first.')
     def choose_ccss(self):
         L = sweeper.list_ccss(getattr(self, 'found_spotread', ''), self.model); cur = os.path.normpath(os.path.expandvars(self.ccss)) if self.ccss else ''
         rows = [(c['name'], ('For your projector. ' if c['match'] else '') + c['about']) for c in L]
-        r = self.pick('Correction file', 'It has to match your projector at full laser. On models with a color filter, such as the NZ700, choose the one for the filter off: the app measures with it out of the light.' if L else
+        r = self.pick('Correction file', 'It has to match your projector at full laser. On models with a color filter, such as the NZ700, choose the one made with the filter %s.' % ('in' if sweeper.FILTER == 'in' else 'off') + '' if L else
                       'None on this computer yet. Browse to one, or go without.', rows, ('File', 'Made for'), next((i for i, c in enumerate(L) if c['path'] == cur), 0 if L and L[0]['match'] else None),
                       (('Browse…', 'browse'), ('No correction', 'none')))
         if r == 'browse':
@@ -677,6 +678,9 @@ class App(tk.Tk):
         w3 = tk.Frame(st, bg=CARD); w3.pack(fill='x', pady=(10, 0))
         lab(w3, 'Color Temp to use', 'Card.Hint.TLabel').pack(side='left', padx=(0, 12))
         self.v_mode = tk.StringVar(value='Custom1'); Segmented(w3, list(MODES), self.v_mode).pack(side='left')
+        self.w_filter = tk.Frame(st, bg=CARD); self.after_modes = w3                # only for models that have one
+        lab(self.w_filter, 'Color filter', 'Card.Hint.TLabel').pack(side='left', padx=(0, 12))
+        self.v_filter = tk.StringVar(value='Out of the light'); Segmented(self.w_filter, list(FILTERS), self.v_filter, command=self.pick_filter).pack(side='left')
         tk.Frame(st, bg=LINE, height=1).pack(fill='x', pady=16)
 
         self.steps = {}
@@ -811,6 +815,29 @@ class App(tk.Tk):
     def load_settings(self):
         c = read_config()
         if c.get('gain_mode') in MODES: self.v_mode.set(c['gain_mode'])
+        self.show_filter()
+
+    def show_filter(self):
+        self.v_filter.set(next(k for k, v in FILTERS.items() if v == sweeper.FILTER))
+        if sweeper.CFG['model_code'] in sweeper.HAS_FILTER: self.w_filter.pack(fill='x', pady=(8, 0), after=self.after_modes)
+        else: self.w_filter.pack_forget()
+
+    def pick_filter(self, name):
+        """the light is a different one with the filter in, so the correction file changes with it, and a new session starts"""
+        want = FILTERS[name]
+        if want == sweeper.FILTER: return
+        if self.busy and not self.quiet: return self.show_filter()
+        kw = dict(filter=want); missing = False
+        if not sweeper.NO_CCSS and sweeper.ccss_filter(os.path.basename(sweeper.CCSS or '')) != want:
+            m = [c for c in sweeper.list_ccss(sweeper.SPOTREAD, sweeper.MODELS.get(sweeper.CFG['model_code'], '')) if c['match'] and c['filter'] == want]
+            m.sort(key=lambda c: os.path.dirname(c['path']).lower() != os.path.dirname(os.path.normpath(sweeper.CCSS or '')).lower())      # one next to the file in use first
+            if m: kw['ccss'] = m[0]['path']
+            else: missing = True
+        self.write_config(**kw); self.show_filter(); self.refresh()
+        self.say('Color filter %s the light from now on.%s' % ('in' if want == 'in' else 'out of', ' Correction file: %s.' % os.path.basename(kw['ccss']) if 'ccss' in kw else ''))
+        if missing:
+            self.dialog('Correction file', 'There is no correction file on this computer that was made for your projector with the filter %s. Choose one in Settings, or go without: contrast is fine, colors will be off.' % ('in' if want == 'in' else 'off'), kind='warn')
+            self.open_settings()
 
     def write_config(self, **kw):
         c = read_config()
@@ -1033,6 +1060,8 @@ class App(tk.Tk):
         def done():
             info = [l.strip() for l in self.out if l.startswith('  ')]
             warn = [l.split('WARNING: ', 1)[1] for l in info if 'WARNING' in l]
+            code = re.search(r'model code (\w+)', ' '.join(info[:1]))
+            if code and code.group(1) != sweeper.CFG['model_code']: self.write_config(model_code=code.group(1)); self.show_filter()
             self.proj = ('warn', ' '.join(warn)) if warn else ('ok', info[0].split(' (')[0] if info else 'projector')
             self.offer_later()
             if 'Dynamic Control is on' in ' '.join(warn) and not (quiet and self.asked_dynamic) and not self.left_over():
@@ -1183,6 +1212,7 @@ class App(tk.Tk):
             with open(os.path.join(sweeper.SESS_DIR, 'current.txt')) as f: name = f.read().strip()
             with open(os.path.join(sweeper.SESS_DIR, name, 'session.json'), encoding='utf8') as f: S = json.load(f)
             if not S.get('sweep') and any(not b.get('color_profile') for b in S.get('baseline', {}).values()): return None     # read before BT.2020 was set: start over
+            if S.get('filter') != sweeper.filter_for(S.get('model_code')): return None     # with the color filter the other way
             return S if S.get('ccss') == sweeper.ccss_name() else None     # made with another correction file: a new session
         except (OSError, ValueError): return None
 
