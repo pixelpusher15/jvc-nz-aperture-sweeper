@@ -7,7 +7,7 @@ import ctypes, datetime as dt, importlib, importlib.util, json, math, os, queue,
 import tkinter as tk
 from tkinter import ttk, filedialog, font as tkfont
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 RES = os.path.dirname(os.path.abspath(__file__))         # the app's own files
 EXE = bool(getattr(sys, 'frozen', False))                # running as the single .exe: its own files are temporary, so settings and results live elsewhere
 HERE = os.environ.get('SWEEP_HOME') or (os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'JVC NZ Aperture Sweeper') if EXE else RES)
@@ -939,10 +939,10 @@ class App(tk.Tk):
             return done() if done else None
         self.run(cmds[0], done=lambda: self.chain(cmds[1:], done, step), step=step)
 
-    def run(self, args, done=None, retry=None, step=None, quiet=False):
+    def run(self, args, done=None, retry=None, step=None, quiet=False, failed=None):
         if self.busy:
             if self.quiet and not quiet:                        # a background check is running: go right after it
-                self.pending = lambda: self.run(args, done, retry, step, quiet)
+                self.pending = lambda: self.run(args, done, retry, step, quiet, failed)
             return
         if read_config().get('gain_mode') != self.v_mode.get(): self.write_config(gain_mode=self.v_mode.get())
         self.quiet = quiet; self.busy = True; self.stopped = False
@@ -952,7 +952,7 @@ class App(tk.Tk):
         if step and self.running != step:                       # a fresh start of this step (not its next command)
             self.steps[step].reset(); self.ap_times = []
         self.args = args; self.running = step; self.refresh()
-        if args[0] in ('baseline', 'sweep', 'dynamic-off'): self.mine = True        # what it leaves changed between the steps is meant to be
+        if args[0] in ('baseline', 'sweep', 'dynamic-off') or args == ['restore']: self.mine = True        # this window answers for it from here until a restore worked
         self.say('\n› ' + ' '.join(args), 'cmd')
         env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
         self.proc = subprocess.Popen([*TOOL, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -962,6 +962,7 @@ class App(tk.Tk):
             for line in p.stdout: self.q.put(('line', line.rstrip()))
             p.wait(); self.q.put(('end', p.returncode))
         threading.Thread(target=reader, args=(self.proc,), daemon=True).start()
+        self.failed = failed
         self.after_run = (done, retry or (lambda: self.run(args, done, step=step, quiet=quiet)))
 
     def progress(self, line):
@@ -1026,9 +1027,10 @@ class App(tk.Tk):
         if self.stopped:
             if step: self.steps[step].finish(False)
             self.refresh()
-            if self.not_back(): self.mine = False; self.run(['restore'])
+            if self.not_back() and self.mine: self.run(['restore'])
             return
         if code == 0:
+            if self.args[0] == 'restore': self.mine = False     # everything is back
             if step and self.proj and self.proj[0] != 'ok': self.proj = None        # it answers again
             self.running = step if done else None               # keep the step lit while the next command of it starts
             if done: done()
@@ -1054,7 +1056,9 @@ class App(tk.Tk):
             return
         self.show_tab('Activity')
         what = {'PROJECTOR': 'Projector', 'METER': 'Meter', 'PATTERN GENERATOR': 'Pattern generator'}.get(kind, 'Something went wrong')
+        failed = self.failed
         self.dialog(what, err or (self.out[-1] if self.out else 'It stopped with an error.'), kind='error')
+        if failed: failed()
 
     def finished_quiet(self, code):
         if code == 0 and self.after_run and self.after_run[0]: self.after_run[0]()
@@ -1078,6 +1082,16 @@ class App(tk.Tk):
         """stop the step and anything it started (spotread holds the meter otherwise)"""
         if os.name == 'nt': subprocess.run(['taskkill', '/T', '/F', '/PID', str(self.proc.pid)], capture_output=True, creationflags=NO_WINDOW)
         else: self.proc.kill()
+        if EXE: threading.Thread(target=self.tidy, args=(self.proc.pid,), daemon=False).start()
+
+    def tidy(self, pid):
+        """a step of the .exe that was stopped cannot clear the folder it unpacked itself into"""
+        import glob, shutil, tempfile
+        for _ in range(10):
+            left = [d for d in glob.glob(os.path.join(tempfile.gettempdir(), '_MEI%d?' % pid)) if os.path.isdir(d)]
+            if not left: return
+            for d in left: shutil.rmtree(d, ignore_errors=True)
+            time.sleep(.5)
 
     def on_close(self):
         if self.busy and not self.quiet and not self.dialog('Quit', 'A step is running. Stop it, restore the projector\'s settings and quit?', ('Keep going', 'Quit'), 'warn'): return
@@ -1239,25 +1253,28 @@ class App(tk.Tk):
         except (ValueError, AssertionError):
             self.dialog('Target white', 'The target white is two numbers, x and y, like 0.3127 and 0.3290 for D65.'); return
         def done():
-            self.mine = False; finished()
-        def finished():
-            if self.dialog('Sweep finished', 'Every aperture is calibrated to %s and measured, and the projector has its own settings back.'
-                           % sweeper.target_name([x, y]), ('Close', 'Open report')):
-                self.open_report()
-        self.chain(self.session_cmds(lambda S: not S or len(sweeper.matching(S)) == len(APS)) +
-                   [['sweep', '--white', '%.4f,%.4f' % (x, y), *self.mode_args()], ['restore'], ['report']], done, step=3)
+            F = sweeper.matching(self.session() or {}); off = [k for k, f in F.items() if f['status'] != 'calibrated']
+            text = 'All %d apertures are measured, with white calibrated to %s.' % (len(F), sweeper.target_name([x, y]))
+            if off: text += ' White stayed a little off at %s: the table shows by how much.' % ', '.join(sorted(off, key=int, reverse=True))
+            text += '\n\nEverything is back the way it was found.' if not self.not_back() else '\n\nNot everything is back yet. Press Restore settings.'
+            if self.dialog('Sweep finished', text, ('Close', 'Open report')): self.open_report()
+        def report(): self.chain([['report']], done, step=3)
+        def after(): self.run(['restore'], report, step=3, failed=report)            # the report is made either way
+        def go(cmds): self.run(cmds[0], (lambda: go(cmds[1:])) if cmds[1:] else after, step=3)
+        go(self.session_cmds(lambda S: not S or len(sweeper.matching(S)) == len(APS)) + [['sweep', '--white', '%.4f,%.4f' % (x, y), *self.mode_args()]])
 
     def do_restore(self):
-        self.mine = False; self.run(['restore'], lambda: self.check(quiet=True))
+        self.run(['restore'], lambda: self.check(quiet=True))
 
     def open_folder(self): os.makedirs(sweeper.SESS_DIR, exist_ok=True); os.startfile(sweeper.SESS_DIR)
 
-    def open_report(self):
+    def open_report(self, made=False):
         S = self.session()
         if not S: return
+        d = os.path.join(sweeper.SESS_DIR, S['name']); t = lambda f: os.path.getmtime(os.path.join(d, f)) if os.path.exists(os.path.join(d, f)) else 0
+        if not made and sweeper.matching(S) and max(t('report.png'), t('report.html')) < t('session.json'): return self.run(['report'], lambda: self.open_report(True))      # a sweep that was stopped, or went on since
         for f in ('report.png', 'report.html'):
-            p = os.path.join(sweeper.SESS_DIR, S['name'], f)
-            if os.path.exists(p): os.startfile(p); return
+            if t(f): os.startfile(os.path.join(d, f)); return
         self.dialog('Report', 'There is no report yet.')
 
     # ------------------------------------------------------------ state
@@ -1290,7 +1307,7 @@ class App(tk.Tk):
         has = bool(S); B = S.get('baseline', {}); F = sweeper.matching(S)
         shared = sweeper.shared_fit() if not B else None         # with readings of its own, a session uses only its own correction
         fitted = bool(S.get('fit') or shared)
-        report = has and any(os.path.exists(os.path.join(sweeper.SESS_DIR, S['name'], f)) for f in ('report.png', 'report.html'))
+        report = has and (bool(F) or any(os.path.exists(os.path.join(sweeper.SESS_DIR, S['name'], f)) for f in ('report.png', 'report.html')))
         p = self.proj
         sub = {'ok': ('%s · connected' % (p or ('', ''))[1], GREEN), 'warn': ('⚠ ' + (p or ('', ''))[1], AMBER), 'err': ((p or ('', ''))[1].split('. ')[0][:80], RED)}.get((p or [None])[0])
         self.l_sub.configure(text=sub[0] if sub else 'Diffuser correction, white calibration and contrast at every lens aperture', foreground=sub[1] if sub else SUB)

@@ -6,6 +6,6 @@ os.makedirs('build', exist_ok=True)
 open('build/version.txt', 'w', encoding='utf8').write(f"""VSVersionInfo(ffi=FixedFileInfo(filevers={n}, prodvers={n}), kids=[StringFileInfo([StringTable('040904B0', [
  StringStruct('CompanyName', 'pixelpusher15'), StringStruct('FileDescription', '{NAME}'), StringStruct('FileVersion', '{v}'), StringStruct('ProductName', '{NAME}'),
  StringStruct('ProductVersion', '{v}'), StringStruct('OriginalFilename', '{NAME}.exe'), StringStruct('LegalCopyright', 'MIT License. No warranty.')])]), VarFileInfo([VarStruct('Translation', [1033, 1200])])])""")
-subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--windowed', '--noupx', '--name', NAME, '--icon', os.path.join(ROOT, 'icon.ico'),
+subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--windowed', '--noupx', '--disable-windowed-traceback', '--name', NAME, '--icon', os.path.join(ROOT, 'icon.ico'),
                 '--version-file', os.path.join(ROOT, 'build', 'version.txt'), '--specpath', 'build', '--paths', ROOT, '--hidden-import', 'sweeper', '--hidden-import', 'keyring.backends.Windows', '--copy-metadata', 'keyring',
                 '--add-data', os.path.join(ROOT, 'icon.ico') + os.pathsep + '.', '--exclude-module', 'pytest', '--exclude-module', 'IPython', 'app.pyw'], check=True)

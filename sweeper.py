@@ -165,7 +165,8 @@ _SIM_TEMP = {'09': (1, 1, 1), '02': (.97, .93, .90), '04': (.90, .92, 1)}   # wh
 _SIM_DIFF = np.array([[1.012, .010, -.004], [.006, .995, .002], [-.003, .012, 1.045]])  # screen -> diffuser
 def sim_save():
     if _SIM_STATE:
-        with open(_SIM_STATE, 'w') as f: json.dump({k: _sim[k] for k in ('ap', 'temp', 'gains', 'corr', 'dc', 'prof', 'level', 'offs', 'pgen', 'pm', 'laser', 'others', 'ip')}, f)
+        with open(_SIM_STATE + '.tmp', 'w') as f: json.dump({k: _sim[k] for k in ('ap', 'temp', 'gains', 'corr', 'dc', 'prof', 'level', 'offs', 'pgen', 'pm', 'laser', 'others', 'ip')}, f)
+        swap(_SIM_STATE + '.tmp', _SIM_STATE)
 def sim_read(pos):
     rng = np.random.default_rng(abs(hash((_sim['pattern'], _sim['ap'], str(_sim['gains']), pos, time.time_ns()))) % 2**32)
     a = -_sim['ap']
@@ -204,9 +205,12 @@ def show(name, tries=2):
         except PgenError:
             if not left: raise
             time.sleep(1)
-class PgenError(RuntimeError): pass
+class PgenError(RuntimeError): host = None
 
 def pgen_ask(host, cmd, timeout=5):
+    try: return _pgen_ask(host, cmd, timeout)
+    except PgenError as e: e.host = host; raise
+def _pgen_ask(host, cmd, timeout):
     """send one command and return what follows OK. A PGenerator (seen on 1.5) answers OK, or OK:value, then 02 0D, within
     about 50 ms. Anything else is an error: a pattern that never came up would be measured as if it had."""
     end = time.monotonic() + timeout; buf = b''
@@ -365,8 +369,13 @@ class Jvc:
         if SIM: self._sim_set(cmd, value); took = True
         else: took = self._send(b'!\x89\x01' + cmd.encode() + value.encode() + b'\n', False, timeout)
         if check:
+            miss = 0
             for i in range(20 if took else 3):    # it can take a moment before the new value reads back, longer when a filter moves
-                if self.get(cmd).upper() == value.upper(): return True
+                v = self.read(cmd)
+                if v is not None and v.upper() == value.upper(): return True
+                if v is None:                     # busy with the change: a few missed answers are fine, a lost connection is not
+                    miss += 1
+                    if (self.s is None and not SIM) or miss > 3: raise JvcError('the projector stopped answering after %s was set' % cmd)
                 nap(.5)
             return False
         return True
@@ -846,6 +855,14 @@ def must(j, cmd, what):
     v = sure(j, cmd)
     if v is None: raise JvcError('it does not say its %s, so that could not be put back. Nothing was changed.' % what)
     return v
+def steady_mode(j):
+    """the picture mode, once the projector has settled on one: a new signal can make it choose another"""
+    m = must(j, 'PMPM', 'picture mode')
+    for _ in range(6):
+        nap(1); n = must(j, 'PMPM', 'picture mode')
+        if n == m: return m
+        m = n
+    raise JvcError('its picture mode keeps changing. Nothing was changed.')
 def powered(j):
     p = j.read('PW')
     if p != '1': raise JvcError('it is not on (power state %s). Turn it on, wait for the picture, then try again.' % p)
@@ -858,7 +875,7 @@ def known(st):
 def note_found(j, st):
     """call before changing anything"""
     no_left_over(); f = found_pending() or {}
-    _found_save(dict(f, t=now(), model_code=st['model_code'], mode=must(j, 'PMPM', 'picture mode'), input=sure(j, 'IP'), aperture=_num(must(j, 'PMLA', 'aperture')), temp=must(j, 'PMCL', 'color temperature').upper(),
+    _found_save(dict(f, t=now(), model_code=st['model_code'], mode=steady_mode(j), input=sure(j, 'IP'), aperture=_num(must(j, 'PMLA', 'aperture')), temp=must(j, 'PMCL', 'color temperature').upper(),
                      profile=must(j, 'PMPR', 'Color Profile'), gamma=sure(j, 'PMGT'), level=sure(j, 'ISIL'), modes={}))
 def note_mode(j, code):
     """call in a custom mode before changing its Correction or gains"""
@@ -918,8 +935,9 @@ def _put_kept(j, f):
     do = _Tries(j)
     for mode in dict.fromkeys((*lit, *dyn)):
         if not do(j.put_mode, mode): continue
-        if mode in lit: do(j.put, 'PMCV', lit[mode], 'its LD Power back')
-        if mode in dyn: do(j.set_dynamic, dyn[mode])
+        ok = do(j.put, 'PMCV', lit[mode], 'its LD Power back') if mode in lit else True
+        if (do(j.set_dynamic, dyn[mode]) if mode in dyn else True) and ok:           # this mode is done: do not come back to it if another one fails
+            f = {**f, **{k: {m: v for m, v in f[k].items() if m != mode} for k in ('laser', 'dynamic') if f.get(k)}}; _found_save({k: v for k, v in f.items() if v != {}})
     do(j.put_mode, home); do.done()
 
 def restore(j=None, dynamic=True):
@@ -953,11 +971,15 @@ def restore(j=None, dynamic=True):
         except (JvcError, OSError) as e: return e
     need = 'aperture' in f or (dynamic and ('dynamic' in f or 'laser' in f)); err = attempt(j) if need else None
     f = found_pending() or {}
+    if err:                                       # the PGenerator keeps the test signal too: a picture mode may only be offered with the signal it was noted under
+        if dynamic and 'pgen' in f: raise JvcError('%s. The PGenerator stays as it is until the projector is back' % str(err).rstrip('.'))
+        raise err if isinstance(err, JvcError) else JvcError(str(err))
     if dynamic and 'pgen' in f:
-        pgen_set(f['pgen'], f.get('pgen_host')); f = found_pending() or {}; f = {k: v for k, v in f.items() if k not in ('pgen', 'pgen_host')}
-        _found_save(f if err else None); print('PGenerator put back to its own signal settings.')
-        if err: nap(8); err = attempt(None)                       # a picture mode can come back only with the signal it was chosen for
-    if err: raise err if isinstance(err, JvcError) else JvcError(str(err))
+        try: pgen_set(f['pgen'], f.get('pgen_host'))
+        except PgenError:
+            if f.get('pgen_host') in (None, PGEN_HOST): raise
+            pgen_set(f['pgen'])                   # it may have a new address
+        _found_save(None); print('PGenerator put back to its own signal settings.')
     f = found_pending() or {}
     if not any(k in f for k in ('aperture', 'dynamic', 'laser', 'pgen')): _found_save(None)
     elif 'dynamic' in f: print('Dynamic Control stays off until the settings are restored.')
@@ -994,7 +1016,7 @@ def to_natural(j, st):
 
 def prepare(j, S, st, temp, step, ready, **more):
     """the same for both baselines and the sweep: BT.2020, 0-255, the custom mode based on High Bright, gains and offsets 0"""
-    known(st); note_found(j, st)
+    known(st); note_found(j, st); st = dict(st, picture_mode=found_pending()['mode'])
     prog('gaintest', detail='BT.2020, %s based on High Bright, gains and offsets 0' % TEMP_NAMES[temp])
     take = lambda c: j.read('PMPR') == c or j.set('PMPR', c)
     before = j.read('PMPR'); filt = filter_for(st['model_code']); want = FILTER_IN[0] if filt == 'in' else WIDE
@@ -1039,6 +1061,7 @@ def signal_back(j, st):
 def laser_100(j, mode):
     """LD Power 100 in the picture mode in use. It stays there between the steps, for the light to stay steady; `restore` puts it back"""
     lc = sure(j, 'PMCV')
+    if must(j, 'PMPM', 'picture mode') != mode: raise JvcError('the picture mode changed while this was being set up. Start again.')
     if lc is None: print('  NOTE: the projector does not say its LD Power. Check in the menu that it is 100.'); return None
     if _num(lc) != LASER_100:
         f = found_pending(); f['laser'] = dict({mode: lc}, **f.get('laser', {})); _found_save(f)      # the first note of a mode is how it was found
@@ -1053,7 +1076,7 @@ def next_gains(P, W, g, p, tops=(0, 0, 0)):
     Only the primaries' colors matter here, not their brightness, so P can come from any aperture."""
     c = np.linalg.solve(P, W)
     t = np.linalg.solve(P, target_xyz())
-    if np.any(c <= 0) or np.any(t <= 0): raise ValueError('primaries do not add up to white; check the meter position')
+    if np.any(c <= 0) or np.any(t <= 0): raise MeterError('the readings do not add up to white. Was the meter covered or moved? Check where it is, then start again.')
     top = 256 + np.array(tops, float)
     k = np.minimum(256 + np.array(g, float), top) * (t / c) ** (1 / p)
     return [int(x) for x in np.clip(np.round(k * (top / k).min() - 256), GAIN_MIN, GAIN_MAX)]
@@ -1343,9 +1366,9 @@ def cmd_window(a):
 
 def cmd_dynamic_off(a):
     """noted first, with its picture mode, so `restore` can turn it back on whatever happens next"""
-    no_moved(); j = Jvc()
+    no_moved(); pgen_signal(); j = Jvc()          # under the test signal, so the mode it is noted for can be chosen again when it goes back
     try:
-        known(projector_state(j)); mode, was = must(j, 'PMPM', 'picture mode'), must(j, 'PMDC', 'Dynamic Control')
+        known(signal_back(j, projector_state(j))); mode, was = steady_mode(j), must(j, 'PMDC', 'Dynamic Control')
         if was != '0':
             f = found_pending() or dict(t=now()); _found_save(dict(f, dynamic=dict({mode: was}, **(f.get('dynamic') or {})))); j.set_dynamic('0')
         print('Dynamic Control is off.')
@@ -1547,7 +1570,9 @@ def main():
     except JvcError as e: sys.exit('PROJECTOR: %s' % e)
     except MeterError as e: sys.exit('METER: %s' % e)
     except OSError as e: sys.exit('FILES: %s' % e)
-    except PgenError as e: sys.exit('PATTERN GENERATOR %s did not answer: %s. Is it on, and on the same network?' % (PGEN_HOST, e))
+    except PgenError as e: sys.exit('PATTERN GENERATOR %s did not answer: %s. Is it on, and on the same network?' % (e.host or PGEN_HOST, e))
+    except Exception as e:
+        import traceback; traceback.print_exc(); sys.exit('Something went wrong in the app itself: %s: %s' % (type(e).__name__, e))
 
 if __name__ == '__main__':
     main()

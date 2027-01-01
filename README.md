@@ -85,7 +85,8 @@ contrast chart, and a table of every aperture's gains, white error, contrast and
 - **Password:** if the projector has a network password, the app asks for it in a small box the first
   time it needs it, or in the setup window. Once the projector accepts it, it is kept in
   your system's password store and you are not asked again.
-- **Stop** ends a step at once and puts everything back. Closing the window does the same.
+- **Stop** ends a step at once and puts everything back. Closing the window does the same. After a sweep that
+  was stopped, *Open report* makes the report from what was measured.
 - **If something goes wrong in the middle** (the projector lost its network, the computer crashed), how
   everything was is noted, and the app offers to restore it the next time it opens. You can also keep the
   settings as they are then. It won't measure until you have chosen. *Restore settings* does it any time.
@@ -138,7 +139,9 @@ tool notes what the projector says it receives, and warns if it isn't BT.2020 in
 
 Before it changes anything, the tool notes how it was, and with which picture mode, in
 `sessions/projector-as-found.json`. Something it can't read, it doesn't change. If that note is damaged, it
-stops and says so. Only one copy of the app can change things at a time, and the white window is taken down if
+stops and says so. Finish or restore a run
+before you go on with another copy of the app (the .exe instead of the source, or another Windows user's):
+each keeps its own note. Only one copy can change things at a time, and the white window is taken down if
 placing the meter is left open for 15 minutes.
 
 ## How it works
@@ -153,8 +156,8 @@ placing the meter is left open for 15 minutes.
    The red, green and blue readings are why it can correct every color, not only white.
 4. **Sweep.** The meter stays in the beam. For each aperture, the tool:
    - sets the aperture and waits for the motor
-   - reads white and works out the Gain red, green and blue that make it D65 (the brightest channel
-     stays at 0, because the gains only go down)
+   - reads white and works out the Gain red, green and blue that make it D65 (one channel stays at
+     its highest, because the gains only go down)
    - first finds, once per sweep, where each gain starts to work (about 20 seconds). On an NZ500 red does
      nothing from 0 to about -16: full white looks the same anywhere in there, but darker grays would turn
      reddish, so the gain is kept at the point where it starts to work
@@ -168,8 +171,9 @@ placing the meter is left open for 15 minutes.
    gain math only needs the primaries' colors, and those don't change with aperture or gain.
    Each aperture starts from the gains the one before it ended on.
 5. **Restore.** When a run ends, or stops with an error, everything goes back in the picture mode it came from,
-   and each setting is read back to check. If one can't be put back, the others still are, the tool says so and
-   keeps the note, so `restore` can try again. `restore --forget` keeps the settings as they are now instead.
+   and each setting is read back to check. If one setting can't be put back, the others still are. If the projector
+   is off, on another input, or won't go to the picture mode it was in, nothing is. Either way the tool says so
+   and keeps the note, so `restore` can try again. `restore --forget` keeps the settings as they are now instead.
    `--keep` leaves the last settings in place until `restore`.
 
 The tool changes only the settings listed above, the aperture, and the gains and offsets of the one mode you
